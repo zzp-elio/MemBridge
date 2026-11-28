@@ -4,8 +4,8 @@
 
 ## 当前焦点
 
-- 已按 [决定 001](docs/decisions/001-refactor-contract.md)、[决定 002](docs/decisions/002-evaluation-fidelity-and-reuse.md) 与 [目标架构](docs/architecture.md) 完成 `task-001` 至 `task-005` 全部重构、审查返修与离线验证。
-- 当前等待用户审阅 diff 并按需决定何时 `git push` 以触发远端 CI 验证，或授权外部真实 LLM/Docker 实验。
+- 已按 [决定 001](docs/decisions/001-refactor-contract.md)、[决定 002](docs/decisions/002-evaluation-fidelity-and-reuse.md) 与 [系统架构](docs/architecture.md) 完成 `task-001` 至 `task-005` 全部重构、审查返修与离线验证。
+- 独立审查已通过 Task 005 主体；公开 README、架构与技术指南已整理。剩余小范围修复：BEAM 事件对齐 YES/NO 严格解析及冒烟对齐异常退出状态。
 - 当前默认不触发真实付费 LLM API 与真实 Memory Server Docker 适配。
 
 ## 任务表
@@ -23,4 +23,6 @@
 
 ## 验证状态
 
-已执行全套离线验证（`uv sync --group dev`、`uv lock --check`、`uv run pytest -v`：65 passed、0 failed、0 skipped；`uv run python scripts/check_tasks.py`：`Task consistency OK: 5 cards`；`git diff --check` 无空白错误），并基于本地真实 `data/` 核实五基准完整题目数（9,307 原生 / 5,776 融合）与 `question_set_sha256`、对照 `scipy.stats.kendalltau` 校验纯 Python Kendall $\tau_b$、完成本地 loopback HTTP 与 Fake OpenAI Stub 的 12 题五基准冒烟与 `Barrier` 并发回归；真实付费外部 LLM API、全量真实实验产物、外部真实 Memory Server（如 Mem0/LightMem 等）及推送后的远端 GitHub Actions 均未在本轮运行，不作虚构宣称。具体记录见各任务卡备注。
+已执行全套离线验证（`uv sync --group dev`、`uv lock --check`、`uv run pytest -v`：65 passed、0 failed、0 skipped；`uv run python scripts/check_tasks.py`：`Task consistency OK: 5 cards`；`git diff --check` 无空白错误），并基于本地真实 `data/` 核实五基准完整题目数（9,307 原生 / 5,776 融合）与 `question_set_sha256`、对照 `scipy.stats.kendalltau` 校验纯 Python Kendall $\tau_b$、完成本地 loopback HTTP 与 Fake OpenAI Stub 的 12 题五基准冒烟与 `Barrier` 并发回归；真实付费外部 LLM API、全量真实实验产物、外部真实 Memory Server（如 Mem0/LightMem 等）均未在本轮运行，不作虚构宣称。具体记录见各任务卡备注。
+
+独立审查：代码提交 `0eab727` 的 [GitHub Actions](https://github.com/zzp-elio/MemBridge/actions/runs/46125478934) 成功，实际为 64 passed、1 skipped（缺少本地真实数据）。公开文档调整不改变业务代码；事件对齐修复尚未实施。
