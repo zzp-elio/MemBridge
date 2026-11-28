@@ -6,6 +6,12 @@
 !.env.example
 !pyproject.toml
 !uv.lock
+!AGENTS.md
+!STATE.md
+!docs/
+!docs/**
+!scripts/
+!scripts/**
 !assets/
 !assets/**
 !configs/
@@ -18,7 +24,6 @@
 !examples/**
 !.github/
 !.github/**
-
 # Never track editor, bytecode, or setuptools metadata inside the allowlist.
 **/.DS_Store
 **/__pycache__/
