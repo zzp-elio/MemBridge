@@ -8,9 +8,9 @@
 2. Benchmark 专属：[`configs/benchmarks/*.yaml`](../../configs/benchmarks/locomo.yaml)（各自 `variant`、`streaming`、默认 `metrics`、Answer/Judge Prompt 与 `max_tokens`）；
 3. 融合套件契约：[`configs/suite.yaml`](../../configs/suite.yaml)（固定 5 基准 `variant`、融合主指标 `llm_judge`/`exact_match`、0..1 分值尺度与 `micro_average` 规则）。
 
-`BenchmarkProfile.protocol_snapshot()` 与 `AppConfig.redacted_snapshot()` 自动剥离或遮蔽 `api_key`，保证密钥绝不写入 `manifest.json`、`summary*.json` 或日志。
+`BenchmarkProfile.protocol_snapshot()` 与 `AppConfig.redacted_snapshot()` 自动剥离或遮蔽 `api_key`，避免将密钥写入 `manifest.json`、`summary*.json` 或日志。
 
-## 2. 阶段复用与防陈旧锁（`manifest.json` + SHA-256）
+## 2. 阶段复用与结果一致性（`manifest.json` + SHA-256）
 
 一次完整或分阶段实验在 `outputs/<run_id>/` 下生成标准产物：
 
@@ -24,23 +24,23 @@
 
 | 报告类型 | 实现函数 | 题目范围与均值规则 | 典型输出 |
 |---|---|---|---|
-| **原生独立报告** | [`reporting/native.py::build_native_report`](../../src/memory_benchmark/reporting/native.py) | 保留全部官方有效题（包括不能映射六类的原生题）；**不输出六大能力分数/汇总**，六类 `capability` 标签仅随逐题 `public_questions.jsonl` 与 `answer_scores.<metric>.jsonl` 落盘 | 按原生 `category` 分组、`official_scope_note`、BEAM 独立附带 `event_ordering_metrics`、LongMemEval 额外附带 `task_averaged_score` 与 `abstention_accuracy`、独立 `efficiency_metrics` + `answer_llm_usage` |
+| **原生独立报告** | [`reporting/native.py::build_native_report`](../../src/memory_benchmark/reporting/native.py) | 保留所选范围内的原生题目（包括不能映射六类的原生题）；六类 `capability` 标签仅随逐题 `public_questions.jsonl` 与 `answer_scores.<metric>.jsonl` 落盘 | 按原生 `category` 分组、`official_scope_note`、BEAM 独立附带 `event_ordering_metrics`、LongMemEval 额外附带 `task_averaged_score` 与 `abstention_accuracy`、独立 `efficiency_metrics` + `answer_llm_usage` |
 | **6 类融合报告** | [`reporting/fusion.py::aggregate_suite_runs`](../../src/memory_benchmark/reporting/fusion.py) | 显式 `--runs` 传入 5 基准；仅保留 `UnifiedCapability` 6 类（逐题等权，BEAM 按整题均值入池）；复合键 `(benchmark, variant, question_id)` 去重；**全题池逐题等权 `micro_average`** | 总微平均分、6 类微平均分、期望/已执行/已计分题数与 `scoring_coverage`、缺失与 `UNDECIDABLE` 计数、各基准贡献与 `formal_eligible` 标记 |
 
 ### 为什么融合不能把五个 Benchmark 均值直接取平均？
 
-五家 Benchmark 映射到 6 类的题量极不均衡（例如 MemBench 1,600 题与 HaluMem 1,952 题，BEAM 仅 280 题）。如果直接做宏平均，小基准每道题权重会变成大基准的 5 倍以上。融合主分与能力分均以**进入 6 类题池的所有单题等权**计算：
+五个 Benchmark 映射到 6 类的题量极不均衡（例如 MemBench 1,600 题与 HaluMem 1,952 题，BEAM 仅 280 题）。如果直接做宏平均，小基准每道题权重会变成大基准的 5 倍以上。融合主分与能力分均以**进入 6 类题池的所有单题等权**计算：
 
 $$\text{Score}_{\text{micro}} = \frac{\sum_{b \in \text{suite}} \sum_{q \in Q^{\text{mapped}}_b} s_{b,q}}{\sum_{b \in \text{suite}} |Q^{\text{mapped}}_b|}$$
 
-缺失预测记为 `0.0` 并留在分母；`UNDECIDABLE` 与 `JUDGE_ERROR` 从可判均分分子分母扣除，同时使 `provisional = true`、`formal_eligible = false`，绝不通过临时删题虚增得分。
+缺失预测记为 `0.0` 并留在分母；`UNDECIDABLE` 与 `JUDGE_ERROR` 从可判均分分子分母扣除，同时使 `provisional = true`、`formal_eligible = false`，此类结果仅用于诊断。
 
-### 正式聚合准入门禁
+### 正式聚合条件
 
 `aggregate_suite_runs(..., allow_diagnostic=False)` 仅接受显式指定的 run 目录，并在遇到以下任一情况时直接拒绝产出正式融合报告（可通过 `--diagnostic` 生成带 `provisional=true` 与 `diagnostic_reasons` 的非正式诊断视图）：
 
 - 缺少 5 个 suite Benchmark 中的任何一个或存在重复 Benchmark/重复 `question_id`；
-- 必要 artifacts（`public_questions.jsonl`、`evaluator_private_labels.jsonl`、`method_predictions.jsonl`、`answer_prompts.prediction.jsonl`、`summary.<primary_metric>.json`、`answer_scores.<primary_metric>.jsonl`）缺失、ID 集合不一致或总量/映射题数/`public_questions.jsonl` 重算 `question_set_sha256` 偏离 `configs/suite.yaml` 固定官方题池；
+- 必要 artifacts（`public_questions.jsonl`、`evaluator_private_labels.jsonl`、`method_predictions.jsonl`、`answer_prompts.prediction.jsonl`、`summary.<primary_metric>.json`、`answer_scores.<primary_metric>.jsonl`）缺失、ID 集合不一致或总量/映射题数/`public_questions.jsonl` 重算 `question_set_sha256` 偏离 `configs/suite.yaml` 固定套件题池；
 - `is_smoke=true`、`is_mock=true`、`dataset_was_truncated=true` 或直接从 `answer_scores` 现场核对出缺失/`UNDECIDABLE`/`JUDGE_ERROR`；
 - 任意 run 存在失败对话，或磁盘 `method_predictions.jsonl` 现算 SHA-256 与 `manifest`/`summary.<metric>.json` 不一致；
 - `memory_server.declared_method` 或 `declared_version` 为 `undeclared`/空，或跨 run 的 `memory_server` 声明、`streaming`、`variant`、Prompt 指纹、Judge 模式（含 `per_rubric`、`compute_event_ordering`）或有效 `answer_llm`/`judge_llm` 语义配置不一致。
