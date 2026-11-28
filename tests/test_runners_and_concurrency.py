@@ -104,8 +104,10 @@ def test_end_to_end_prediction_evaluation_and_latency_separation(tmp_path: Path)
     eval_summary = run_artifact_evaluation(run_ctx.run_dir, create_evaluator("f1"), expected_benchmark="locomo")
     assert eval_summary.mean_score == 1.0
     saved_summary = json.loads(Path(eval_summary.summary_path).read_text(encoding="utf-8"))
-    assert saved_summary["capability_breakdown"][0]["label_zh"] == "事实回忆"
-    assert saved_summary["capability_breakdown"][0]["layer"] == "事实"
+    assert "capability_breakdown" not in saved_summary
+    assert saved_summary["category_breakdown"][0]["category"] == "4"
+    score_records = read_jsonl(Path(eval_summary.score_path))
+    assert score_records[0]["capability"] == UnifiedCapability.FACT_RECALL.value
 
 
 def test_single_conversation_non_200_raises_error(tmp_path: Path) -> None:
@@ -175,10 +177,12 @@ def test_missing_prediction_and_undecidable_denominator_integrity(tmp_path: Path
     assert summary_u.provisional is True
     assert summary_u.undecidable_count == 1
     assert summary_u.mean_score == 1.0
-    group = saved["capability_breakdown"][0]
-    assert group["overall_score"] == saved["mean_score"]
-    assert group["scored_questions"] == saved["scored_questions"]
-    stats = calculate_score_statistics(read_jsonl(paths.metric_scores_path("llm_judge")))
+    assert "capability_breakdown" not in saved
+    assert saved["scored_questions"] == 1
+    assert saved["undecidable_count"] == 1
+    score_rows = read_jsonl(paths.metric_scores_path("llm_judge"))
+    assert all(row["capability"] == UnifiedCapability.FACT_RECALL.value for row in score_rows)
+    stats = calculate_score_statistics(score_rows)
     assert stats["overall_score"] == summary_u.mean_score
 
 

@@ -224,13 +224,13 @@ flowchart TB
     D[原生问题与能力标签] --> X[选择本次评测范围]
     X --> P[同一执行及逐题评分流水线]
     P --> S[逐题分数及配置快照]
-    S --> N[独立报告：原生 category / 官方指标]
+    S --> N[独立报告：原生 category / 官方指标（不含 6 类汇总）]
     S --> C[验证 suite 覆盖及实验兼容性]
     C --> F[筛选六类能力，逐题等权]
     F --> G[融合报告：总分 / 六类分数 / 覆盖率]
 ```
 
-独立模式按照经核实的原生协议选题和评分。不能仅因 capability=null 就删掉原生题。融合模式使用固定 suite：五个 Benchmark 的版本/variant、样本集合、能力映射和主评分规则。事实回忆、多证据综合、时间与顺序、记忆更新、拒答、个性化，每题一个主要标签。无法归类的题不进入融合统计。
+独立模式按照经核实的原生协议选题和评分，仅输出原生题型与官方指标（不输出 6 类能力汇总；六类标签仅随逐题记录保存）。不能仅因 capability=null 就删掉原生题。融合模式使用固定 suite：五个 Benchmark 的版本/variant、样本集合（含固定题池与题目指纹）、能力映射和主评分规则。事实回忆、多证据综合、时间与顺序、记忆更新、拒答、个性化，每题一个主要标签。无法归类的题不进入融合统计。
 
 完整独立结果可以复用于融合报告；只运行融合子集未必可生成完整原生报告。融合主分和每类能力分均为逐题等权平均（micro average），不是五个数据集均分。不同原生评分（如 BEAM 的 0/0.5/1 与选择题 0/1）须有固定、明确的归一化规则。优先采用上游协议，LoCoMo 自定义 Judge 单独标明；不能把目前配置直接宣称为官方复现。HaluMem 当前仅讨论 QA 范围。
 
@@ -306,7 +306,7 @@ flowchart TB
 ```
 
 - 零外部 API 自动化测试：协议 JSON 白名单、空记忆、超时与重试、评分输出解析、配置兼容、时序、原生/融合分数、失败与保存等。使用本地 HTTP 与确定性 fake；不依赖真实 API 正确率。
-- 极小固定冒烟集：建议 LoCoMo 2、LongMemEval 5、BEAM 2、MemBench 1、HaluMem 2，共约 12 题（实际以分支和 fixture 为准）。正常情况下约 12 次 Answer、11 次 Judge（MemBench EM，不含 Memory Server 自身调用及重试）。每 Session 少量短消息，LoCoMo 至少两隔离空间、一空间至少两个 Session。覆盖具名 speaker、时间、更新、拒答、偏好、rubric、选择题与流式插问。
+- 极小固定冒烟集：LoCoMo 2、LongMemEval 5、BEAM 2、MemBench 1、HaluMem 2，共 12 题（实际以分支和 fixture 为准）。在当前默认配置下共 14 次 ingest、12 次 retrieve、12 次 Answer、13 次逐题/逐 rubric Judge（含 BEAM 两条题共 4 条 rubric 项，MemBench 为 EM，另按非空答句行数对 BEAM `event_ordering` 执行基于 LLM 的等价对齐判断，不含 Memory Server 自身调用及重试）。每 Session 少量短消息，LoCoMo 至少两隔离空间、一空间至少两个 Session。覆盖具名 speaker、时间、更新、拒答、偏好、rubric、`event_ordering`、选择题与流式插问。
 - 并发正确性：3 个小 Conversation、各 2 Session、1 问题；worker=2/3；使用 barrier/event 与计数器验证重叠、上限、保序、隔离、单任务失败及结果完整。不要靠总耗时猜测并发；不做压力测试。
 - 真实冒烟使用 `run -b <name|all> --smoke -w N` 的目标入口，独立 run_id 与报告标识。答案错误、合法空记忆、合法 UNDECIDABLE 均不算流程失败（拒判需提示）；协议、请求、解析、产物保存失败应明确失败。冒烟通过不保证真实准确率、长上下文及高负载。真实付费调用必须由用户显式授权。
 

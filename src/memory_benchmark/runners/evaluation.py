@@ -21,7 +21,6 @@ from memory_benchmark.core import (
     ConfigurationError,
     GoldAnswerInfo,
     Question,
-    UnifiedCapability,
 )
 from memory_benchmark.evaluators import AnswerEvaluator
 from memory_benchmark.storage import (
@@ -266,10 +265,9 @@ def run_artifact_evaluation(
         category_breakdown = _build_category_breakdown(score_records, categories)
         if category_breakdown:
             summary_dict["category_breakdown"] = category_breakdown
-    if capabilities:
-        capability_breakdown = _build_capability_breakdown(score_records, capabilities)
-        if capability_breakdown:
-            summary_dict["capability_breakdown"] = capability_breakdown
+    eo_summary = _build_event_ordering_summary(score_records)
+    if eo_summary is not None:
+        summary_dict["event_ordering_metrics"] = eo_summary
 
     atomic_write_jsonl(score_path, score_records)
     atomic_write_json(summary_path, summary_dict)
@@ -307,12 +305,16 @@ def _resolve_evaluation_protocol(
     if llm_props is not None and prompt_props is not None:
         eval_proto["deterministic"] = False
         eval_proto["evaluator_mode"] = getattr(evaluator, "mode", "binary")
+        eval_proto["per_rubric"] = bool(getattr(evaluator, "per_rubric", False))
+        eval_proto["compute_event_ordering"] = bool(
+            getattr(evaluator, "compute_event_ordering", False)
+        )
         eval_proto["judge_llm"] = llm_props.semantic_dict()
         eval_proto["judge_prompt_sha256"] = prompt_props.judge_prompt_sha256()
         eval_proto["is_mock_judge"] = callable(getattr(evaluator, "completion_fn", None))
     if protocol_snapshot:
         for key in ("judge_llm", "judge_prompt_sha256", "prompts"):
-            if key in protocol_snapshot:
+            if key in protocol_snapshot and key not in eval_proto:
                 eval_proto[key] = protocol_snapshot[key]
     return eval_proto
 
@@ -581,41 +583,48 @@ def _build_category_breakdown(
     return breakdown
 
 
-def _build_capability_breakdown(
+def _build_event_ordering_summary(
     score_records: list[dict[str, Any]],
-    capabilities: dict[str, str],
-) -> list[dict[str, Any]]:
-    by_cap: dict[str, list[dict[str, Any]]] = defaultdict(list)
+) -> dict[str, Any] | None:
+    """汇总 BEAM `event_ordering` 的对齐 F1、tau_norm 与 final_score，不混入主均分。"""
+    valid_entries: list[dict[str, Any]] = []
+    error_count = 0
     for record in score_records:
-        qid = record["question_id"]
-        if qid in capabilities:
-            by_cap[capabilities[qid]].append(record)
+        details = record.get("details")
+        if not isinstance(details, dict):
+            continue
+        eo = details.get("event_ordering_metrics")
+        if not isinstance(eo, dict):
+            continue
+        if eo.get("status") == "error":
+            error_count += 1
+            continue
+        if all(
+            isinstance(eo.get(k), (int, float))
+            for k in ("precision", "recall", "f1", "tau_norm", "final_score")
+        ):
+            valid_entries.append(eo)
+    if not valid_entries and error_count == 0:
+        return None
 
-    breakdown: list[dict[str, Any]] = []
-    for cap_key in sorted(by_cap):
-        records = by_cap[cap_key]
-        stats = calculate_score_statistics(records)
-        label_zh = cap_key
-        layer = "Unknown"
-        try:
-            uc = UnifiedCapability(cap_key)
-            label_zh = uc.label_zh
-            layer = uc.layer
-        except (ValueError, KeyError):
-            pass
+    def _avg(key: str) -> float | None:
+        if not valid_entries:
+            return None
+        return sum(float(item[key]) for item in valid_entries) / len(valid_entries)
 
-        breakdown.append(
-            {
-                "capability": cap_key,
-                "label_zh": label_zh,
-                "layer": layer,
-                "question_count": stats["total_questions"],
-                "mean_score": stats["overall_score"],
-                "human_review_count": stats["undecidable_count"] + stats["judge_error_count"],
-                **_public_score_fields(stats),
-            }
-        )
-    return breakdown
+    return {
+        "evaluated_questions": len(valid_entries),
+        "error_count": error_count,
+        "mean_precision": _avg("precision"),
+        "mean_recall": _avg("recall"),
+        "mean_f1": _avg("f1"),
+        "mean_tau_norm": _avg("tau_norm"),
+        "mean_final_score": _avg("final_score"),
+        "note": (
+            "BEAM compute_metrics.py::evaluate_event_ordering computes align P/R/F1, tau_norm "
+            "(displayed in upstream report_results.py), and final_score=tau_norm*f1 alongside per-rubric llm_judge_score."
+        ),
+    }
 
 
 def _public_score_fields(stats: dict[str, Any]) -> dict[str, Any]:

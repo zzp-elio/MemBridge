@@ -32,7 +32,7 @@ flowchart TD
 - **三类通用评分器**（[`src/memory_benchmark/evaluators/`](../../src/memory_benchmark/evaluators/)）：
   - `ExactMatchEvaluator`：全字选项匹配（如 `(B)`/`B.` -> `B`，拒绝整句误包含）与归一化精确匹配；
   - `F1Evaluator`：词袋 Token F1 基线；
-  - `LLMJudgeEvaluator`：Pydantic `BinaryJudgeEvaluation`（LoCoMo/LongMemEval/MemBench/HaluMem 物理杜绝 `PARTIAL`）与 `RubricJudgeEvaluation`（BEAM 支持 `CORRECT=1.0`/`PARTIAL=0.5`/`WRONG=0.0`），并支持正则及首词降级解析。遇到缺失锚点路由为 `UNDECIDABLE`（排除出可判分均分并标 `provisional=true`），调用失败或无法解析记为 `JUDGE_ERROR`（CLI 返回非零退出码）。
+  - `LLMJudgeEvaluator`：Pydantic `BinaryJudgeEvaluation`（LoCoMo/LongMemEval/HaluMem 二元模式物理杜绝 `PARTIAL`）与 `RubricJudgeEvaluation`（BEAM 开启 `per_rubric=True`，对每条 rubric 项逐条调用官方 JSON judge 输出 `1.0/0.5/0.0` 后对整题求均值；`event_ordering` 额外按 `compute_metrics.py` 计算基于 `align_with_llm` 的 Precision/Recall/F1、Kendall `tau_norm` 与 `final_score` 并独立落盘记录）。遇到缺失锚点或任一 rubric 项无法裁决时整题路由为 `UNDECIDABLE`（排除出可判分均分并标 `provisional=true`），调用失败或无法解析记为 `JUDGE_ERROR`（CLI 返回非零退出码）。
 
 ## 4. 已确认局限
 

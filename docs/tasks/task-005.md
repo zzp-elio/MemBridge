@@ -1,7 +1,7 @@
 ---
 id: task-005
 title: 独立审查返修、BEAM 官方评分与 CLI 文档完善
-status: todo
+status: done
 depends_on: [task-004]
 created: 2026-11-28
 ---
@@ -35,13 +35,13 @@ pyproject.toml、uv.lock、必要的 CI 配置；现有 core、runner、reportin
 
 ## 验收标准
 
-- [ ] 干净默认安装能够运行 BEAM 和全套离线 smoke；CI 依赖修复，记录实际结果。
-- [ ] 正式聚合拒绝漏题、重复题、固定题池不符、陈旧预测哈希、未完成或协议不一致；诊断模式不会冒充正式成绩。
-- [ ] Query 拒绝未完成 ingest、数据变化或声明冲突；继承原声明，URL 变化仅提示；无新增远端身份接口。
-- [ ] 独立报告无六类能力分数，融合仍可按逐题记录正确统计。
-- [ ] BEAM 多 rubric 与 event_ordering 按官方源码核实实现，测试证明实际调用/评分/聚合行为；更新 smoke 预算和协议差异记录。
-- [ ] 中英文 README 真实命令示例可理解且与当前 CLI 一致，相关技术文档同步。
-- [ ] 运行 uv run pytest、uv run python scripts/check_tasks.py、git diff --check，报告真实通过/失败/跳过和未验证项。
+- [x] 干净默认安装能够运行 BEAM 和全套离线 smoke；CI 依赖修复，记录实际结果。
+- [x] 正式聚合拒绝漏题、重复题、固定题池不符、陈旧预测哈希、未完成或协议不一致；诊断模式不会冒充正式成绩。
+- [x] Query 拒绝未完成 ingest、数据变化或声明冲突；继承原声明，URL 变化仅提示；无新增远端身份接口。
+- [x] 独立报告无六类能力分数，融合仍可按逐题记录正确统计。
+- [x] BEAM 多 rubric 与 event_ordering 按官方源码核实实现，测试证明实际调用/评分/聚合行为；更新 smoke 预算和协议差异记录。
+- [x] 中英文 README 真实命令示例可理解且与当前 CLI 一致，相关技术文档同步。
+- [x] 运行 uv run pytest、uv run python scripts/check_tasks.py、git diff --check，报告真实通过/失败/跳过和未验证项。
 
 ## 不要做的事
 
@@ -51,3 +51,8 @@ pyproject.toml、uv.lock、必要的 CI 配置；现有 core、runner、reportin
 
 - 用户已明确批准本卡范围。开始实施时同步 STATE 与卡片为 doing，完成后才标 done。
 - 审查者仅核实 GitHub 源码、CI 日志和本地开发者报告，未独立运行真实数据或读取本地 BEAM 上游源码；实施者须自行复核，勿将审查意见当作已验证实现。
+- 实施核实记录（2026-11-28）：
+  - **CI 依赖根因**：`.github/workflows/tests.yml` 执行 `uv sync --group dev && uv run pytest -q`，此前 `datasets>=2.0` 仅放在 `[project.optional-dependencies].beam`；已移入默认 `[project].dependencies` 并刷新 `uv.lock`，通过 `uv sync --group dev` 与 `uv lock --check`。远端 GitHub Actions 需待用户授权推送后实际触发验证。
+  - **BEAM 上游源码核实**（`third_party/benchmarks/BEAM/` commit `3e12035532eb85768f1a7cd779832b650c4b2ef9`：`src/evaluation/compute_metrics.py`、`run_evaluation.py`、`report_results.py`、`src/prompts.py:11547-11617`）：确认全部 10 项能力对 `rubric: list[str]` 逐条调用 `unified_llm_judge_base_prompt` 输出 `{"score": 1.0|0.5|0.0, "reason": ...}` 求均值 `llm_judge_score`；`event_ordering` 同时计算 `align_with_llm` + P/R/F1 + Kendall `tau_norm` + `final_score`（上游 `report_results.py` 表格展示 `tau_norm`）。MemBridge 已恢复逐条 rubric 评判并按纯 Python 实现 Kendall $\tau_b$（经与 `scipy.stats.kendalltau` 对照一致，免除新增 `scipy` 运行依赖），`event_ordering_metrics` 单独输出而不改写 `overall_score` 或融合逐题等权权重；smoke 固定预算更新为 12 Answer + 13 JSON Judge（含 BEAM 4 条 rubric）+ 按非空回答行数执行的 `event_ordering` 等价对齐调用。
+  - **融合与复用加固**：已实测本地 `data/` 五套完整题池写入 `configs/suite.yaml`（9,307 原生题 / 5,776 融合题及重算含 `options` 的 `expected_question_set_sha256`），正式 `aggregate` 拒绝 `undeclared`、缺损/重复/`public_questions` SHA 不符、磁盘预测 SHA 陈旧、`per_rubric`/`compute_event_ordering`/有效配置不一致输入（测试用独立 `suite_path` 覆盖完整逻辑而不放宽默认 `configs/suite.yaml`）；静态 `query` 校对 `dataset_sha256`（含 Session/Turn 内容与时间及 Question/options）、继承省略声明、拒绝显式冲突并对 `--server-url` 变更向 `stderr` 告警。
+  - **未验证边界**：未运行真实付费 LLM API 全量评测、未启动真实外部 Memory Server Docker 容器，且未执行未经授权的 `git push`（远端 CI 结果待推送后观察）。

@@ -14,22 +14,22 @@
 
 一次完整或分阶段实验在 `outputs/<run_id>/` 下生成标准产物：
 
-- `manifest.json`：区分非语义运行时信息（`max_workers`、`server_url`、`timeout_seconds`、`git_commit`）、调用方声明的 `memory_server`（`declared_method`、`declared_version`，框架无法验证黑盒内部）、数据集身份（`question_set_sha256`、`data_identity`）以及 `shared_protocol`；分阶段在 `stages.ingest` / `stages.query` / `stages.answer` / `stages.eval` 记录**该阶段实际生效配置**。
-- **静态 `ingest` -> `query` 复用核验**：`_verify_prior_ingest_for_query()` 验证目标 `run_dir` 存在已完成 `ingest` 的 `manifest.json` 与 `conversation_status.json`，且 `benchmark_name`、`benchmark_variant` 与 `question_set_sha256` 一致（注：只能校验本地产物状态，不能证明黑盒远程记忆库仍未重启清空）。
+- `manifest.json`：区分非语义运行时信息（`max_workers`、`server_url`、`timeout_seconds`、`git_commit`）、调用方声明的 `memory_server`（`declared_method`、`declared_version`，框架无法验证黑盒内部）、数据集完整身份指纹（`dataset_sha256`、`question_set_sha256`、`data_identity`）以及 `shared_protocol`；分阶段在 `stages.ingest` / `stages.query` / `stages.answer` / `stages.eval` 记录**该阶段实际生效配置**。
+- **静态 `ingest` -> `query` 复用核验**：`_verify_prior_ingest_for_query()` 严格校验目标 `run_dir` 存在已完成 `ingest` 的 `manifest.json` 与 `conversation_status.json`，校验 `benchmark_name`、`benchmark_variant`、`is_smoke`、`dataset_was_truncated`、`provider_method`、覆盖 Session/Turn/时间与 Question/options 的 `dataset_sha256` / `question_set_sha256` 一致性，以及全部目标对话均已完成 `ingest`。若 `query` 省略 `--server-method`/`--server-version` 则自动继承 `ingest` 声明，显式传冲突声明直接报错；若 `--server-url` 发生变化则向 `stderr` 输出警示（不阻断，远程服务端持久化状态仍由用户负责）。
 - **离线重答 `answer` 与离线重评 `eval`**：
   - `membridge answer --run-dir ...` 读取 `public_questions.jsonl` 与 `answer_prompts.prediction.jsonl` 中的 `formatted_memory` 重新调用 Answer LLM，**零次访问 Memory Server**，并刷新 `manifest["prediction_file_sha256"]`。
-  - `membridge eval --run-dir ...` 将实际执行的 Judge 模型、温度、Prompt 指纹写入 `summary.<metric>.json` 与 `manifest["stages"]["eval"][metric]`，同时关联当时被评分的 `prediction_file_sha256`；一旦用户后续离线重答，未重新 `eval` 的旧评分文件会被 `aggregate` 识别为陈旧产物并拒绝。
+  - `membridge eval --run-dir ...` 将实际执行的 Judge 模型、温度、`evaluator_mode`、`per_rubric`、`compute_event_ordering` 与 Prompt 指纹写入 `summary.<metric>.json` 与 `manifest["stages"]["eval"][metric]`，同时关联当时被评分的 `prediction_file_sha256`；一旦用户后续离线重答或修改预测文件，未重新 `eval` 的旧评分会被 `aggregate` 重新计算磁盘 SHA-256 并拦截。
 
 ## 3. 双模式统计：原生报告 vs 6 类融合报告
 
 | 报告类型 | 实现函数 | 题目范围与均值规则 | 典型输出 |
 |---|---|---|---|
-| **原生独立报告** | [`reporting/native.py::build_native_report`](../../src/memory_benchmark/reporting/native.py) | 保留全部官方有效题（包括不能映射六类的原生题） | 按原生 `category` 分组、`official_scope_note`、LongMemEval 额外附带 `task_averaged_score`、独立 `efficiency_metrics` + `answer_llm_usage` |
-| **6 类融合报告** | [`reporting/fusion.py::aggregate_suite_runs`](../../src/memory_benchmark/reporting/fusion.py) | 显式 `--runs` 传入 5 基准；仅保留 `UnifiedCapability` 6 类；复合键 `(benchmark, variant, question_id)` 去重；**全题池逐题等权 `micro_average`** | 总微平均分、6 类微平均分、期望/已执行/已计分题数与 `scoring_coverage`、缺失与 `UNDECIDABLE` 计数、各基准贡献与 `formal_eligible` 标记 |
+| **原生独立报告** | [`reporting/native.py::build_native_report`](../../src/memory_benchmark/reporting/native.py) | 保留全部官方有效题（包括不能映射六类的原生题）；**不输出六大能力分数/汇总**，六类 `capability` 标签仅随逐题 `public_questions.jsonl` 与 `answer_scores.<metric>.jsonl` 落盘 | 按原生 `category` 分组、`official_scope_note`、BEAM 独立附带 `event_ordering_metrics`、LongMemEval 额外附带 `task_averaged_score` 与 `abstention_accuracy`、独立 `efficiency_metrics` + `answer_llm_usage` |
+| **6 类融合报告** | [`reporting/fusion.py::aggregate_suite_runs`](../../src/memory_benchmark/reporting/fusion.py) | 显式 `--runs` 传入 5 基准；仅保留 `UnifiedCapability` 6 类（逐题等权，BEAM 按整题均值入池）；复合键 `(benchmark, variant, question_id)` 去重；**全题池逐题等权 `micro_average`** | 总微平均分、6 类微平均分、期望/已执行/已计分题数与 `scoring_coverage`、缺失与 `UNDECIDABLE` 计数、各基准贡献与 `formal_eligible` 标记 |
 
 ### 为什么融合不能把五个 Benchmark 均值直接取平均？
 
-五家 Benchmark 映射到 6 类的题量极不均衡（例如 MemBench 与 HaluMem 各自上千题，BEAM 仅约 280 题）。如果直接做宏平均，280 题的小基准每道题权重会变成大基准的 5 倍以上。融合主分与能力分均以**进入 6 类题池的所有单题等权**计算：
+五家 Benchmark 映射到 6 类的题量极不均衡（例如 MemBench 1,600 题与 HaluMem 1,952 题，BEAM 仅 280 题）。如果直接做宏平均，小基准每道题权重会变成大基准的 5 倍以上。融合主分与能力分均以**进入 6 类题池的所有单题等权**计算：
 
 $$\text{Score}_{\text{micro}} = \frac{\sum_{b \in \text{suite}} \sum_{q \in Q^{\text{mapped}}_b} s_{b,q}}{\sum_{b \in \text{suite}} |Q^{\text{mapped}}_b|}$$
 
@@ -39,7 +39,8 @@ $$\text{Score}_{\text{micro}} = \frac{\sum_{b \in \text{suite}} \sum_{q \in Q^{\
 
 `aggregate_suite_runs(..., allow_diagnostic=False)` 仅接受显式指定的 run 目录，并在遇到以下任一情况时直接拒绝产出正式融合报告（可通过 `--diagnostic` 生成带 `provisional=true` 与 `diagnostic_reasons` 的非正式诊断视图）：
 
-- 缺少 5 个 suite Benchmark 中的任何一个或存在重复 Benchmark/重复复合键；
-- `is_smoke=true`、`is_mock=true`、`dataset_was_truncated=true` 或存在缺失/`UNDECIDABLE`/`JUDGE_ERROR`；
-- 任意 run 存在失败对话或 `prediction_file_sha256` 与评分摘要不一致；
-- 跨 run 的 `memory_server` 声明、共享全局 LLM、主指标、`variant`、Prompt 指纹或 Judge 温度/模型配置不一致。
+- 缺少 5 个 suite Benchmark 中的任何一个或存在重复 Benchmark/重复 `question_id`；
+- 必要 artifacts（`public_questions.jsonl`、`evaluator_private_labels.jsonl`、`method_predictions.jsonl`、`answer_prompts.prediction.jsonl`、`summary.<primary_metric>.json`、`answer_scores.<primary_metric>.jsonl`）缺失、ID 集合不一致或总量/映射题数/`public_questions.jsonl` 重算 `question_set_sha256` 偏离 `configs/suite.yaml` 固定官方题池；
+- `is_smoke=true`、`is_mock=true`、`dataset_was_truncated=true` 或直接从 `answer_scores` 现场核对出缺失/`UNDECIDABLE`/`JUDGE_ERROR`；
+- 任意 run 存在失败对话，或磁盘 `method_predictions.jsonl` 现算 SHA-256 与 `manifest`/`summary.<metric>.json` 不一致；
+- `memory_server.declared_method` 或 `declared_version` 为 `undeclared`/空，或跨 run 的 `memory_server` 声明、`streaming`、`variant`、Prompt 指纹、Judge 模式（含 `per_rubric`、`compute_event_ordering`）或有效 `answer_llm`/`judge_llm` 语义配置不一致。

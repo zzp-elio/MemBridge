@@ -1,4 +1,4 @@
-"""独立 Benchmark 原生评测报告生成（保留未映射六类题目与官方题型分布）。"""
+"""独立 Benchmark 原生评测报告生成（保留原生题型分布、官方指标与黑盒效率）。"""
 
 from __future__ import annotations
 
@@ -8,13 +8,16 @@ from pathlib import Path
 from typing import Any
 
 from memory_benchmark.core import ConfigurationError, UnifiedCapability, load_suite_config
-from memory_benchmark.runners.evaluation import calculate_score_statistics
+from memory_benchmark.runners.evaluation import (
+    _build_event_ordering_summary,
+    calculate_score_statistics,
+)
 from memory_benchmark.storage import ExperimentPaths, atomic_write_json, read_jsonl
 
 _DEFAULT_SCOPE_NOTES: dict[str, str] = {
     "locomo": "Independent LoCoMo evaluation retains categories 1-4 (excluding category 5 adversarial without gold answer).",
     "longmemeval": "Independent LongMemEval evaluation includes all native question types including _abs abstention.",
-    "beam": "Independent BEAM evaluation scores all 10 probing abilities with 3-tier rubric (0 / 0.5 / 1.0).",
+    "beam": "Independent BEAM evaluation scores all 10 probing abilities via per-rubric LLM judging (0/0.5/1.0 mean) and reports align-based event_ordering metrics separately.",
     "membench": "Independent MemBench evaluation scores all 11 multiple-choice question_types via ExactMatch (0 / 1).",
     "halumem": "Independent HaluMem evaluation covers QA-only interleaved streaming protocol; non-QA upstream tasks are outside scope.",
 }
@@ -59,9 +62,6 @@ def build_native_report(
     if not native_breakdown:
         native_breakdown = _compute_native_breakdown(score_records)
 
-    mapped_records = [r for r in score_records if _is_valid_six_capability(r.get("capability"))]
-    unmapped_count = len(score_records) - len(mapped_records)
-
     scope_note = _scope_note_for(benchmark_name, project_root)
     is_smoke = bool(manifest.get("is_smoke"))
     is_mock = bool(manifest.get("is_mock"))
@@ -89,10 +89,18 @@ def build_native_report(
         ]
         scores["task_averaged_score"] = (sum(cat_means) / len(cat_means)) if cat_means else None
         abs_records = [
-            r for r in score_records if r.get("capability") == UnifiedCapability.ABSTENTION.value
+            r
+            for r in score_records
+            if str(r.get("question_id") or "").endswith("_abs")
+            or str(r.get("category") or "").endswith("_abs")
+            or r.get("capability") == UnifiedCapability.ABSTENTION.value
         ]
         if abs_records:
             scores["abstention_accuracy"] = calculate_score_statistics(abs_records)["overall_score"]
+
+    eo_summary = eval_summary.get("event_ordering_metrics") or _build_event_ordering_summary(score_records)
+    if isinstance(eo_summary, dict):
+        scores["event_ordering_metrics"] = eo_summary
 
     efficiency = dict(pred_summary.get("efficiency_metrics") or {})
     answer_usage = _aggregate_answer_usage(pred_rows)
@@ -123,12 +131,9 @@ def build_native_report(
             "judge_error_count": stats["judge_error_count"],
             "completion_rate": eval_summary.get("completion_rate"),
             "scoring_coverage": stats["scoring_coverage"],
-            "mapped_six_capability_count": len(mapped_records),
-            "unmapped_count": unmapped_count,
         },
         "scores": scores,
         "native_category_breakdown": native_breakdown,
-        "six_capability_breakdown": eval_summary.get("capability_breakdown") or [],
         "efficiency_metrics": efficiency,
         "evaluation_protocol": eval_summary.get("evaluation_protocol") or {},
     }
@@ -184,16 +189,6 @@ def _compute_native_breakdown(score_records: list[dict[str, Any]]) -> list[dict[
             }
         )
     return rows
-
-
-def _is_valid_six_capability(raw: Any) -> bool:
-    if raw is None:
-        return False
-    try:
-        UnifiedCapability(str(raw))
-        return True
-    except ValueError:
-        return False
 
 
 def _scope_note_for(benchmark_name: str, project_root: str | Path) -> str:

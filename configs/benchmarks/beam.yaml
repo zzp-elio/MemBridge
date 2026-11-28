@@ -1,6 +1,9 @@
 # BEAM Benchmark Profile
-# 来源说明见 docs/research/benchmark-protocols.md §3（Answer 对齐 BEAM/src/prompts.py::answer_generation_for_rag；
-# Judge 收敛为单次 Rubric 三档判分 1.0/0.5/0.0 并显式注入官方 rubric 列表）。
+# 来源核查见 docs/research/benchmark-protocols.md §3：
+# - Answer 对齐 BEAM/src/prompts.py::answer_generation_for_rag；
+# - Judge 对齐 BEAM/src/prompts.py::unified_llm_judge_base_prompt 与 compute_metrics.py：
+#   对每道题的 rubric: list[str] 逐条评 1.0(CORRECT)/0.5(PARTIAL)/0.0(WRONG) 后按题求均值，
+#   并在 event_ordering 额外计算 align_with_llm + Precision/Recall/F1 + tau_norm + final_score。
 variant: "100k"
 streaming: false
 metrics:
@@ -34,29 +37,23 @@ prompts:
 
     RESPONSE:
   judge_system: |
-    You are an expert evaluator judging compliance with a 3-tier rubric on BEAM.
-    Rules:
-    - Verdict CORRECT (1.0): Complete compliance. Required positive elements present and accurate; prohibited negative constraints absent.
-    - Verdict PARTIAL (0.5): Partial compliance. Captures primary key facts/entities, but misses secondary items or local details.
-    - Verdict WRONG (0.0): No compliance. Required element missing, incorrect, or contradictory.
-    - Verdict UNDECIDABLE (0.0): Context is missing to judge objectively; route to human review.
+    You are an expert evaluator tasked with judging whether the predicted response demonstrates compliance with ONE specific RUBRIC CRITERION from BEAM.
 
-    Return ONLY valid JSON matching the schema:
-    {"reason": "detailed rubric-based scoring reasoning", "verdict": "CORRECT" | "PARTIAL" | "WRONG" | "UNDECIDABLE"}
+    Rules aligned with BEAM unified_llm_judge_base_prompt:
+    1. Positive vs Negative Constraints: Pay close attention to whether the criterion requires an element to be present (positive) or absent ("no", "not", "avoid", "absent" negative constraints).
+    2. Responsiveness Requirement: A compliant response must be on-topic with respect to [Question] and attempt to answer it. If off-topic or evasive, verdict is WRONG (0.0), even for negative constraints.
+    3. Semantic Tolerance: Judge by meaning, accepting paraphrases, synonyms, case/whitespace differences, and equivalent number/currency/date expressions.
+    4. Style Neutrality: Ignore tone or verbosity unless formatting is explicitly mandated by the rubric criterion.
+    5. Scoring Scale:
+       - Verdict CORRECT (1.0): Complete compliance with the rubric criterion.
+       - Verdict PARTIAL (0.5): Partial compliance (primary core satisfied, minor inaccuracy or incomplete detail).
+       - Verdict WRONG (0.0): No compliance (required element missing/incorrect or prohibited element present).
+       - Verdict UNDECIDABLE (0.0): Critical reference anchor is missing so compliance cannot be verified objectively; route to human review.
+
+    Return ONLY a valid JSON object matching the schema:
+    {"reason": "detailed explanation of whether the rubric criterion was satisfied", "verdict": "CORRECT" | "PARTIAL" | "WRONG" | "UNDECIDABLE"}
   judge_user: |
     [Question]: {question}
     [Question Time]: {question_time}
-    [Gold Answer]: {gold_answer}
-    [Rubric]:
-    {rubric}
+    [Rubric Criterion]: {rubric_item}
     [Predicted Answer]: {predicted_answer}
-  task_judge_prompts:
-    event_ordering: |
-      You are evaluating an event-ordering answer on BEAM. Judge BOTH semantic event coverage and relative ordering against the rubric.
-      - Verdict CORRECT (1.0): All required events are present and their relative order is fully correct.
-      - Verdict PARTIAL (0.5): Meaningful partial correctness, but omits an event or contains local ordering errors.
-      - Verdict WRONG (0.0): Fundamentally incorrect or provides no meaningful ordered reconstruction.
-      - Verdict UNDECIDABLE (0.0): Critical reference context missing.
-
-      Return ONLY valid JSON matching the schema:
-      {"reason": "detailed ordering and coverage analysis", "verdict": "CORRECT" | "PARTIAL" | "WRONG" | "UNDECIDABLE"}

@@ -208,13 +208,13 @@ def _add_common_conn_args(parser: argparse.ArgumentParser) -> None:
     )
     g.add_argument(
         "--server-method",
-        default="undeclared",
-        help="Caller-declared Memory Server system name recorded in manifest for compatibility checks.",
+        default=None,
+        help="Caller-declared Memory Server system name recorded in manifest (query inherits prior ingest declaration if omitted).",
     )
     g.add_argument(
         "--server-version",
-        default="undeclared",
-        help="Caller-declared Memory Server version/config identifier recorded in manifest.",
+        default=None,
+        help="Caller-declared Memory Server version/config identifier recorded in manifest (query inherits prior ingest declaration if omitted).",
     )
     g.add_argument(
         "--timeout-seconds",
@@ -559,6 +559,20 @@ def _execute_single_benchmark(
         model_name=reader.client.model_name if reader else "none",
         output_root=app_cfg.outputs_root,
     )
+    manifest_file = run_ctx.run_dir / "manifest.json"
+    if args.subcommand == "query" and manifest_file.is_file():
+        try:
+            prior_manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            prior_manifest_data = {}
+        prior_url = str(prior_manifest_data.get("server_url") or "").strip()
+        current_url = str(getattr(args, "server_url", "") or "").strip()
+        if prior_url and current_url and prior_url.rstrip("/") != current_url.rstrip("/"):
+            print(
+                f"Warning: query --server-url '{current_url}' differs from prior ingest server_url "
+                f"'{prior_url}'. Ensure this endpoint still points to the same persisted Memory Server state.",
+                file=sys.stderr,
+            )
 
     is_ingest_only = args.subcommand == "ingest"
     is_query_only = args.subcommand == "query"
@@ -580,8 +594,8 @@ def _execute_single_benchmark(
     }
     memory_server_meta = {
         "provider_method": getattr(provider, "method_name", args.method),
-        "declared_method": getattr(args, "server_method", "undeclared"),
-        "declared_version": getattr(args, "server_version", "undeclared"),
+        "declared_method": getattr(args, "server_method", None),
+        "declared_version": getattr(args, "server_version", None),
     }
 
     pred_summary = run_predictions(

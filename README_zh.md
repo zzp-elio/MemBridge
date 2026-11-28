@@ -27,8 +27,8 @@
 
 MemBridge 将**独立原生评测**与**跨基准融合对比**物理分离：
 
-- **独立原生评测模式**（`reporting/native.py`）：遵循经源码与数据核实的官方口径与原生 category（例如 LoCoMo 保留 1–4 类并排除无标注的 category 5 对抗题，BEAM 采用三档 `rubric` 0/0.5/1.0，MemBench 采用选择题 `ExactMatch`，LongMemEval 保留 `_abs` 拒答并输出 `task_averaged_score`，HaluMem 仅声明覆盖 QA 流式评测任务）。无法映射 6 类的题目保留在原生报告中。
-- **6 类能力融合模式**（`configs/suite.yaml` + `reporting/fusion.py`）：通过 `aggregate` 显式汇合 5 个完整单基准运行，筛选映射入 6 类的题池，校验证照复合键 `(benchmark, variant, question_id)` 无重复与协议兼容，按**全题池逐题等权 (micro average)** 计算总分与六维能力分（不用 5 套数据集均值做宏平均）。正式聚合严格拒绝 `smoke`、`mock`、截断子集、未完成或协议/版本不兼容输入。
+- **独立原生评测模式**（`reporting/native.py`）：严格按核实后的上游口径保留全部有效原生题型与官方指标（LoCoMo 保留 1–4 类并排除无标注 category 5；BEAM 采用逐条 `rubric` 均值 0/0.5/1.0 并单独输出 `event_ordering` 对齐 P/R/F1 与 Kendall $\tau_{\text{norm}}$；MemBench 覆盖 11 类 `ExactMatch`；LongMemEval 含 `_abs` 拒答、`task_averaged_score` 与 `abstention_accuracy`；HaluMem 声明为 QA 流式协议）。**独立报告不再输出六大能力分数或 6 类汇总**，仅呈现原生 category、官方指标与黑盒效率指标（逐题 `capability` 标签随 `public_questions.jsonl` 与 `answer_scores.<metric>.jsonl` 保留）。
+- **6 类能力融合模式**（`configs/suite.yaml` + `reporting/fusion.py`）：显式聚合适配固定融合套件（默认 5 基准共 **9,307** 道原生题 / **5,776** 道映射题）的完整、兼容结果，按 `capability` 过滤入池（每题等权 1 票，BEAM 以整题均值入池不按 rubric 条数加权），校对全套产物文件、磁盘预测 SHA-256、题目身份指纹及 `0..1` 尺度，以**全题池逐题等权 (`micro_average`)** 计算总分与六维能力分。正式聚合严格拒绝 `smoke`、`mock`、截断子集、`undeclared` 服务声明、未重评陈旧分数及协议不兼容输入。
 
 | 类型 | 做对时该回答什么 | 收进来的代表性原题 |
 | :--- | :--- | :--- |
@@ -42,7 +42,7 @@ MemBridge 将**独立原生评测**与**跨基准融合对比**物理分离：
 > **不进入融合 6 类（保留在原生独立报告中）**：LoCoMo cat 3 开放域常识、BEAM `contradiction_resolution`/`instruction_following`/`summarization`、MemBench `highlevel`/`noisy`/`post_processing`、HaluMem `Memory Conflict`/`Generalization & Application`。
 
 **统一评测裁决矩阵**：
-评测端提供三个通用评测器：**字符串精确匹配 (`ExactMatch`)**、**Token 级重叠度 (`F1`)** 以及 Pydantic 双模式 **`LLMJudge` 裁判**（二元模式物理禁用 `PARTIAL`；BEAM 量规模式开放 `CORRECT=1.0`/`PARTIAL=0.5`/`WRONG=0.0`）。遇到缺失证据或时间锚点不足时输出 `UNDECIDABLE` 路由转人工复核，从可判均分分子分母排除并标为 `provisional=true`。
+评测端提供三个通用评测器：**字符串精确匹配 (`ExactMatch`)**、**Token 级重叠度 (`F1`)** 以及 Pydantic 双模式 **`LLMJudge` 裁判**（二元模式物理禁用 `PARTIAL`；BEAM 启用逐条 `rubric` 均值 0/0.5/1.0 并独立报告 `event_ordering` 对齐 P/R/F1 与 Kendall $\tau_{\text{norm}}$）。遇到缺失证据或时间锚点不足时输出 `UNDECIDABLE` 路由转人工复核，从可判均分分子分母排除并标为 `provisional=true`。
 
 ---
 
@@ -248,75 +248,64 @@ flowchart LR
 评测中间层与被测记忆系统采用 **C/S 微服务解耦架构**：
 评测端只负责发送评测流量（调度 Ingest、Retrieve 并打分），被测记忆系统作为独立 HTTP Server 运行（实现 `/ingest` 与 `/retrieve`）。
 
-### 1. 安装 uv 与依赖初始化
-
-推荐使用现代 Python 极速包管理工具 [uv](https://docs.astral.sh/uv/) 初始化环境：
+### 1. 安装 uv 与初始化依赖
 
 ```bash
-# 1. 安装 uv (如未安装)
-# macOS / Linux:
+# 安装 uv（如尚未安装，macOS / Linux）
 curl -LsSf https://astral.sh/uv/install.sh | sh
-# 或使用 Homebrew:
-# brew install uv
 
-# 2. 一键创建虚拟环境并锁定安装依赖
+# 安装运行依赖（已默认包含 BEAM Parquet/Arrow 所需的 datasets）
 uv sync
+
+# 如需运行本地离线自动化测试，请同步 dev 分组（含 pytest）
+uv sync --group dev
 ```
 
-### 2. 配置环境变量
+### 2. 配置 `.env` 与检查有效配置
 
-复制 `.env.example` 为 `.env`，配置用于答题和裁判的大模型参数：
+复制 `.env.example` 为 `.env`，填写用于答题与裁判的大模型参数（兼容 OpenAI `/v1/chat/completions` 接口）。密钥仅保存在环境变量/本地 `.env` 中，绝不会写入 `manifest.json`、摘要报告或日志：
 
 ```bash
 cp .env.example .env
 ```
 
-在 `.env` 中填写以下变量（兼容任何提供 OpenAI `/v1/chat/completions` 接口的模型服务或中转地址）：
-
 ```bash
 API_KEY=your_api_key_here
 BASE_URL=https://api.openai.com/v1
 MODEL_NAME=gpt-4o-mini
+# 可选分角色覆盖：ANSWER_MODEL / JUDGE_MODEL 等
+# 若被测 Memory Server 启用了 Bearer Token 鉴权，可配置：
+# MEMORY_SERVER_TOKEN=
 ```
 
-### 3. Benchmark 数据集
+在零网络调用下检查脱敏后的有效配置快照（`api_key` 自动替换为 `***REDACTED***`）：
 
-原始评测数据不在这个 Git 仓库里。请下载到项目根目录的 `data/`。
+```bash
+uv run membridge run -b beam --print-config
+```
+
+### 3. 下载 Benchmark 数据集（全量正式评测用）
+
+原始数据不纳入 Git 版本库，下载后放置在项目根目录的 `data/` 下（若仅先用 `--smoke` 验证接口连通性，可先跳过下载 `data/`）。
 
 数据集仓库：[https://huggingface.co/datasets/BuptZZP/agentmemorybench-data](https://huggingface.co/datasets/BuptZZP/agentmemorybench-data)
-
-先登录 Hugging Face（若页面要求同意数据条款，同意后会自动通过，无需人工审批）：
 
 ```bash
 pip install -U huggingface_hub
 hf auth login
+
+# 方式 A：按需极速拉取单个基准（推荐先拉 LoCoMo 约 2.7 MB）
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "locomo/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "longmemeval/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "BEAM/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "membench/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "halumem/**" --local-dir data
+
+# 方式 B：拉取全套 5 基准数据集（约 5.6 GB）
+# hf download BuptZZP/agentmemorybench-data --repo-type dataset --local-dir data
 ```
 
-#### 下载方式
-
-- **方式 A：按需极速下载指定基准（推荐）**：
-  无需下载整套 ~5.6 GB 完整仓库，按需仅拉取当前实验所需数据：
-  ```bash
-  # 仅下载 LoCoMo（约 2.7 MB，秒级完成，推荐首选用于冒烟探活）
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "locomo/**" --local-dir data
-
-  # 仅下载 MemBench（约 625 MB，涵盖 0-10k 与 100k 轨迹）
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "membench/**" --local-dir data
-
-  # 仅下载 HaluMem（约 134 MB）
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "halumem/**" --local-dir data
-
-  # 下载 LongMemEval（约 2.8 GB）或 BEAM（约 1.2 GB）
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "longmemeval/**" --local-dir data
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "BEAM/**" --local-dir data
-  ```
-
-- **方式 B：下载全量数据集（约 5.6 GB）**：
-  ```bash
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --local-dir data
-  ```
-
-请在项目根目录运行，或用 `--project-root` 指向项目根。适配器读取的相对路径是：
+请在项目根目录运行（或用 `--project-root` 显式指向项目根），适配器按以下相对路径读取：
 
 ```text
 data/locomo/locomo10.json
@@ -332,150 +321,204 @@ data/membench/Membenchdata/data2test/0-10k/
 data/membench/Membenchdata/data2test/100k/
 ```
 
-当前仓库已完整收录五大基准（`locomo`、`longmemeval`、`membench`、`halumem`、`BEAM`）。下载后可在 `data/` 下使用 `shasum -a 256 -c checksums.sha256` 校验文件完整性。切勿将 `data/` 提交进 Git。各上游数据集仍保留其原始许可证。
+校验完整性：`cd data && shasum -a 256 -c checksums.sha256`。切勿提交 `data/` 至 Git，各数据集保留其上游原始许可证。
 
 ---
 
-### 4. 运行评测实验
+### 4. 实验产物目录 (`outputs/<run_id>/`)
 
-#### ⚡ 30 秒极速上手体验（配合内置参考记忆服务）
+每次运行的全部产物固定写入独立的 `outputs/<run_id>/` 目录。为防误覆盖已有实验结果，`run` 与 `ingest` 遇到已占用非空目录会**直接拒绝写入**（仅 `query` 显式复用已有 `ingest` 目录）：
 
-无需配置复杂的外部服务或 Docker 容器即可体验 MemBridge 的标准 C/S 评测：
-
-```bash
-# 终端 1: 启动参考记忆服务 (纯 Python 标准库，0 外部依赖)
-python examples/memory_server.py --port 8000
-
-# 终端 2: 运行打包好的五基准 12 题固定冒烟套件（需在 .env 配置 API_KEY）
-uv run membridge run -b all --smoke --server-url http://127.0.0.1:8000
+```text
+outputs/<run_id>/
+├── manifest.json                         # 数据集/题目 SHA-256、各阶段快照、脱敏配置协议
+├── checkpoints/
+│   └── conversation_status.json          # 按 Conversation 记录完成/失败状态
+├── artifacts/
+│   ├── public_questions.jsonl            # 公开题目、category 与 6 类 capability 标签
+│   ├── evaluator_private_labels.jsonl    # 私有标准答案、BEAM rubric 与 HaluMem 关键记忆点
+│   ├── answer_prompts.prediction.jsonl   # 保存的 formatted_memory 与实际答题 Prompt
+│   ├── method_predictions.jsonl          # 逐题生成答案与 answer_llm_usage Token 消耗
+│   └── answer_scores.<metric>.jsonl      # 逐题分值、verdict、rubric_results、event_ordering_metrics
+├── summaries/
+│   ├── summary.json                      # 写入/检索延迟与返回记忆 Token 等黑盒效率统计
+│   ├── summary.<metric>.json             # 指标摘要、原生 category 分布与预测文件 SHA-256
+│   └── native_report.<metric>.json       # 独立原生报告（不含 6 类汇总）
+└── logs/
+    └── events.jsonl                      # 脱敏事件与失败日志
 ```
 
-#### 方式 A：一键固定五基准冒烟测试（12 题全分支探活）
+执行 `run -b all` 时，会在每个子基准生成 `outputs/<suite_run_id>__<benchmark>/`，并在顶层生成 `outputs/<suite_run_id>_aggregate.json`。
 
-启动 Memory Server 后运行固定冒烟集合，一次覆盖 LoCoMo（2 题）、LongMemEval（5 题）、BEAM（2 题）、MemBench（1 题）与 HaluMem（2 题）：
+---
 
-```bash
-uv run membridge run -b all --smoke --server-url http://127.0.0.1:8002 -w 2
-```
+### 5. 面向真实使用流程的完整场景
 
-> **`--smoke` 的作用**：直接加载打包在 [`src/memory_benchmark/fixtures/smoke/`](src/memory_benchmark/fixtures/smoke/data/locomo/locomo10.json) 下的极小原始格式 fixture（共 12 题、14 个 session、约 12 次 Answer + 11 次 Judge + 1 次 EM）。冒烟使用独立的 `smoke_*` 实验目录并标记 `formal_eligible=false`，绝不混入正式融合统计。
+#### 场景 1：五基准 12 题固定冒烟（连通性与协议探活）
 
-#### 方式 B：全量正式评测（单基准或全套件）
-
-通过 `--server-url` 与 `--server-method`/`--server-version` 声明黑盒被测系统并执行正式评测：
+- **前置条件**：已启动实现 `/ingest` 与 `/retrieve` 的 Memory Server（下例使用零依赖 [`examples/memory_server.py`](examples/memory_server.py)），且 `.env` 中已填入有效大模型密钥。
+- **预期外部调用与成本**：加载随代码打包的 [`src/memory_benchmark/fixtures/smoke/`](src/memory_benchmark/fixtures/smoke/data/locomo/locomo10.json)（10 个对话、12 题），共发起 **14 次 `/ingest`、12 次 `/retrieve`、12 次 Answer LLM、13 次 JSON 模式 Judge**（含 LoCoMo 2 题、LongMemEval 5 题、BEAM 2 题共 4 条 rubric、HaluMem 2 题；MemBench 走 `exact_match`），另按 BEAM `event_ordering` 非空回答行数发起等价判断调用（每行最多 2 次非 JSON 对齐请求）。
+- **注意**：`smoke` 结果自动标记 `is_smoke=true`、`formal_eligible=false`，不得进入正式融合统计；另请注意 [`examples/memory_server.py`](examples/memory_server.py) 为纯内存实现（重启后不持久化数据）。
 
 ```bash
-# 1. 单基准正式评测（默认读取 configs/benchmarks/locomo.yaml 的 metrics 与 variant）
-uv run membridge run \
-  -b locomo \
-  --server-url http://127.0.0.1:8002 \
-  --server-method my-mem --server-version v1.0
+# 终端 1：启动内置零依赖参考 Memory Server
+uv run python examples/memory_server.py --port 8000
 
-# 2. 顺序跑完 suite 中的全部五个 Benchmark 并自动输出融合报告
+# 终端 2：运行固定 5 基准 12 题冒烟套件（w=2 并发）
 uv run membridge run \
   -b all \
-  --server-url http://127.0.0.1:8002 \
+  --smoke \
+  -u http://127.0.0.1:8000 \
+  --server-method reference-echo --server-version demo-v1 \
+  -w 2 \
+  --run-id smoke_demo_01
+```
+
+产物位于 `outputs/smoke_demo_01__locomo/summaries/native_report.f1.json`（及 `__longmemeval`、`__beam`、`__membench`、`__halumem`）和 `outputs/smoke_demo_01_aggregate.json`。
+
+#### 场景 2：单基准全量正式评测
+
+- **前置条件**：对应真实数据集已在 `data/` 就绪；Memory Server 已启动；必须显式提供非 `undeclared` 的 `--server-method` 与 `--server-version`（后续进入正式 `aggregate` 时强制检查）。
+- **并发与重跑提示**：`-w` 越大总耗时越短，但高并发对服务端的竞争会体现在延迟统计中；若重跑需更换 `--run-id`，或改用场景 5 的离线 `answer`/`eval`。
+
+```bash
+uv run membridge run \
+  -b locomo \
+  -u http://127.0.0.1:8002 \
   --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_locomo_v1
+```
+
+#### 场景 3：一键顺序评测全套件五基准（`run -b all`）
+
+- **执行规则**：按照 [`configs/suite.yaml`](configs/suite.yaml) 依次完整执行 `locomo`、`longmemeval`、`beam`、`membench`、`halumem`（**从不跳过或猜测复用历史运行**），全部结束后自动聚合输出 `outputs/<run_id>_aggregate.json`。
+- **成本提示**：正式全套件包含 **9,307** 道原生题（其中 **5,776** 道进入 6 类融合池），会产生成千上万次 LLM 调用，请先通过 `--smoke` 确认连通性与格式完全正确。
+
+```bash
+uv run membridge run \
+  -b all \
+  -u http://127.0.0.1:8002 \
+  --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_suite_v1
+```
+
+#### 场景 4：静态基准分阶段执行（`ingest` -> `query` -> `eval`）
+
+适用于记忆构建耗时很长、希望把入库与问答评测拆开执行的静态基准：
+
+- **适用范围**：仅限静态基准（`locomo`、`longmemeval`、`beam`、`membench`）。
+- **流式例外 (`halumem`)**：`halumem` 必须按 `after_session_id` 严格交错 `ingest -> retrieve`，**`ingest` 与 `query` 会在启动前直接报错拒绝**；请直接使用 `membridge run -b halumem ...`。
+- **责任边界与核验**：执行 `query` 时 MemBridge 会核验同目录下 `ingest` 阶段 `manifest.json`、`checkpoints/conversation_status.json`、`provider_method`、覆盖 Session/Turn 内容与时间及 Question/options 的 `dataset_sha256` 和 `question_set_sha256`；**保证远程 Memory Server 在 `ingest` 到 `query` 期间持续运行并持久化数据属于用户与服务端责任**（客户端不做状态探测或自动恢复）。
+- **声明继承与 URL 变更告警**：若 `query` 省略 `--server-method` / `--server-version`，自动继承 `ingest` 记录的服务声明；若显式传入与 `ingest` 不一致的值直接报错；若 `--server-url` 与 `ingest` 时不同，客户端会向 `stderr` 打印告警提示但不强行阻断。
+
+```bash
+# 阶段 1：仅向 Memory Server 写入静态会话历史（0 次 Answer/Judge LLM 调用）
+uv run membridge ingest \
+  -b beam \
+  -u http://127.0.0.1:8002 \
+  --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_beam_staged
+
+# 阶段 2：复用同一 --run-id（自动继承 --server-method/--server-version）执行检索与答题
+uv run membridge query \
+  -b beam \
+  -u http://127.0.0.1:8002 \
+  -w 4 \
+  --run-id mymem_beam_staged
+
+# 阶段 3：离线评分并输出原生独立报告（0 次 Memory Server 调用）
+uv run membridge eval \
+  --run-dir outputs/mymem_beam_staged \
   -w 4
 ```
 
-#### 方式 C：阶段解耦与离线复用（写入 / 检索 / 重答 / 评分 / 聚合分离）
+#### 场景 5：离线重答（`answer`）与离线重评（`eval`）
 
-当记忆建库成本高，或需要多次离线更换答题 Prompt/Model 与重评分时（注意：HaluMem 属流式基准，启动前禁止拆分为独立 `ingest`/`query`，但支持离线 `answer`/`eval`）：
+复用已落盘的 `formatted_memory` 重新调 Answer 模型，或切换指标/Judge 模型离线重评（对静态实验和已跑完的 `halumem` 均有效，**零次访问 Memory Server**）。`eval` 会核对预测文件 `file_sha256`，若重跑了 `answer` 必须重新 `eval`，否则 `aggregate` 会拒绝陈旧分数：
 
 ```bash
-# 阶段 1：仅写入静态对话历史（不调答题模型）
-uv run membridge ingest -b locomo --run-id exp_locomo_01 --server-url http://127.0.0.1:8002
+# 基于 artifacts/answer_prompts.prediction.jsonl 中保存的记忆上下文离线重答
+uv run membridge answer --run-dir outputs/mymem_beam_staged -w 4
 
-# 阶段 2：校验同源 ingest 已完成后检索并生成回答
-uv run membridge query -b locomo --run-id exp_locomo_01 --server-url http://127.0.0.1:8002
+# 基于更新后的 artifacts/method_predictions.jsonl 离线重评分
+uv run membridge eval --run-dir outputs/mymem_beam_staged --metrics llm_judge -w 4
+```
 
-# 可选离线重答：直接复用已落盘的 formatted_memory，零次访问 Memory Server
-uv run membridge answer --run-dir outputs/exp_locomo_01
+#### 场景 6：显式融合聚合（正式 `aggregate` vs 诊断 `--diagnostic`）
 
-# 阶段 3：离线打分并生成原生独立报告（自动记录本次实际 Judge 配置）
-uv run membridge eval --run-dir outputs/exp_locomo_01 --metrics f1,llm_judge
+显式传入已完成的单基准运行目录，生成 6 类微平均报告：
 
-# 融合聚合：显式选取 5 份完整、兼容的单基准实验产物，计算 6 类微平均总分
+- **正式模式**（默认）：要求精确覆盖 [`configs/suite.yaml`](configs/suite.yaml) 的 5 套官方题池（`locomo` 1540/1444、`longmemeval` 500/500、`beam` 400/280、`membench` 3400/1600、`halumem` 3467/1952），全产物无缺失无重题且与 `public_questions.jsonl` 重算 `question_set_sha256` 及磁盘 `method_predictions.jsonl` SHA-256 一致，零缺失/零 `UNDECIDABLE`/零 `JUDGE_ERROR`，具备明确的非 `undeclared` `--server-method`/`--server-version`，且 5 跑的有效 Answer/Judge/server 语义配置完全一致。
+- **诊断模式（`--diagnostic`）**：允许检视单基准、smoke、mock 或部分失败运行（报告自动标为 `formal_eligible=false`、`provisional=true` 并列出 `diagnostic_reasons`）。
+
+```bash
+# 生成正式 6 类微平均融合报告
 uv run membridge aggregate \
-  --runs outputs/run_locomo outputs/run_longmemeval outputs/run_beam outputs/run_membench outputs/run_halumem \
-  --output outputs/fusion_report.json
+  --runs outputs/mymem_locomo outputs/mymem_longmemeval outputs/mymem_beam outputs/mymem_membench outputs/mymem_halumem \
+  --output outputs/mymem_formal_fusion.json
+
+# 生成非正式诊断视图（例如查看未跑全的冒烟/局部结果）
+uv run membridge aggregate \
+  --runs outputs/smoke_demo_01__locomo outputs/smoke_demo_01__beam \
+  --diagnostic \
+  --output outputs/smoke_diagnostic.json
+```
+
+#### 场景 7：内部隐藏调试/子集截断参数（仅限本地排查）
+
+CLI 内置了一组隐藏调试参数（`argparse.SUPPRESS`）：`-c` / `--max-conversations`、`-q` / `--max-questions`（别名 `--max-questions-per-conversation`）、`--max-sessions`（别名 `--max-sessions-per-conversation`）与 `--max-turns`（别名 `--max-turns-per-session`）。一旦启用，运行目录会被标记 `dataset_was_truncated: true`、`formal_eligible: false`，**正式 `aggregate` 严禁录入**。
+
+```bash
+# 仅跑 1 条 LoCoMo 对话的前 2 题做零 API 本地排查
+uv run membridge run \
+  -b locomo \
+  -c 1 -q 2 \
+  -u http://127.0.0.1:8000 \
+  --mock-llm \
+  --metrics f1 \
+  --run-id debug_subset_01
 ```
 
 ---
 
 ## 命令行参数完整参考 (CLI Reference)
 
-MemBridge 采用 **子命令（Subcommand）流水线架构**：
-
 | 子命令 (Subcommand) | 核心职责 | 是否访问 Memory Server |
 | :--- | :--- | :--- |
-| `run` *(缺省默认)* | 单基准或 `-b all` 五基准全流程（写入 $\rightarrow$ 检索答题 $\rightarrow$ 评分 $\rightarrow$ 原生/融合报告） | 是 |
+| `run` *(缺省默认)* | 单基准或 `-b all` 五基准全流程（写入 -> 检索答题 -> 评分 -> 原生/融合报告） | 是 |
 | `ingest` | 阶段一：仅向 Memory Server 写入静态对话历史（流式 `halumem` 禁用） | 是 |
-| `query` | 阶段二：校验 `ingest` 完成后检索并生成回答（流式 `halumem` 禁用） | 是 |
+| `query` | 阶段二：校验同源 `ingest` 指纹与完成状态后检索并生成回答（流式 `halumem` 禁用） | 是 |
 | `answer` | 离线重答：基于已保存的 `formatted_memory` 重新调用 Answer LLM | 否 |
-| `eval` | 阶段三：离线打分并输出 `native_report.<metric>.json`，写入当前实际 Judge 配置 | 否 |
-| `aggregate` | 显式校对 5 基准完整度与协议兼容性，输出 6 类微平均融合报告 | 否 |
+| `eval` | 阶段三：离线打分并输出 `native_report.<metric>.json`，记录实际 Judge 协议配置 | 否 |
+| `aggregate` | 显式校对 5 基准题池、产物完整性与协议兼容性，输出 6 类微平均融合报告 | 否 |
 
 ### 1. 通用、数据与连接选项
 
 | 参数 (Option) | 短选项 | 默认值 | 取值范围 / 示例 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `--benchmark` | `-b` | `locomo` | `locomo`, `longmemeval`, `halumem`, `beam`, `membench`, `all` (`run`) | 目标评测基准或 `all`（五基准融合套件）。 |
-| `--variant` | `-V` | profile 默认值 | 如 `s_cleaned`, `100k`, `0_10k`, `medium` | 单基准数据子集变体（`configs/benchmarks/*.yaml` 指定）。 |
+| `--variant` | `-V` | profile 默认值 | `locomo10`, `s_cleaned`, `100k`, `0_10k`, `medium` | 单基准数据变体（禁止与 `-b all` 混用）。 |
 | `--smoke` | - | `False` | 标志位 | 运行随代码打包的 5 基准 12 题固定原始冒烟数据，结果标记 `formal_eligible=false`。 |
-| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | 被测 Memory Server 的 HTTP 根地址。 |
-| `--server-method` | - | `undeclared` | 字符串（如 `mem0`） | 调用方声明的黑盒记忆系统名称，存入 `manifest.json` 供融合校验。 |
-| `--server-version` | - | `undeclared` | 字符串（如 `v1.2`） | 调用方声明的黑盒记忆系统版本/配置标识。 |
-| `--max-workers` | `-w` | `1` | 整数（如 `4`, `10`） | 会话级多线程并发 Worker 数；完成一个 Conversation 立刻持久化并在结尾按原始顺序整理。 |
-| `--run-id` | - | 自动生成唯一 ID | 字符串（如 `exp_locomo_01`） | 实验 ID（产物位于 `outputs/{run_id}/`）。已有非空目录会拒绝写入。 |
-| `--timeout-seconds` | - | `1800` | 正数 | `/ingest` 与 `/retrieve` HTTP 读超时秒数。 |
+| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | 被测 Memory Server 的 HTTP 根地址（`query` 若变更向 `stderr` 发告警）。 |
+| `--server-method` | - | `None`（`run`/`ingest` 记 `undeclared`；`query` 继承前值） | 字符串（如 `mem0`） | 调用方声明的记忆系统名称；正式 `aggregate` 拒绝 `undeclared`。 |
+| `--server-version` | - | `None`（`run`/`ingest` 记 `undeclared`；`query` 继承前值） | 字符串（如 `v1.2`） | 调用方声明的记忆系统版本/配置标识；正式 `aggregate` 拒绝 `undeclared`。 |
+| `--max-workers` | `-w` | `1` | 整数（如 `4`, `10`） | 会话级并发 Worker 数；完成一个 Conversation 立刻落盘并在结尾确定性排序。 |
+| `--run-id` | - | 自动生成唯一 ID | 字符串（如 `exp_locomo_01`） | 实验 ID（产物位于 `outputs/{run_id}/`）。已有目录拒写；`query` 必填。 |
+| `--timeout-seconds` | - | `1800` | 正浮点数 | `/ingest` 与 `/retrieve` HTTP 读超时秒数。 |
 | `--print-config` | - | `False` | 标志位 | 打印密钥脱敏后的有效配置 JSON 快照并退出。 |
 | `--project-root` | - | `.` | 路径字符串 | 项目根目录路径。 |
 
 ### 2. 指标、离线复用与聚合选项
 
-| 参数 (Option) | 短选项 | 适用子命令 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `--metrics` | - | `run`, `eval` | 各基准 profile 默认指标 | 逗号分隔指标（`f1`, `exact_match`, `llm_judge`）。 |
-| `--mock-llm` | - | `run`, `query`, `answer` | `False` | 强制使用本地 `FakeAnswerLLMClient`（标记 `is_mock=true`，不可入正式聚合）。 |
-| `--run-dir` | - | `answer`, `eval` | **必填** | 目标实验目录路径。 |
-| `--runs` | - | `aggregate` | **必填** | 显式传入的 5 个完整单基准运行目录列表。 |
-| `--diagnostic` | - | `aggregate` | `False` | 允许为不完整/`mock`/`smoke`/不兼容运行生成标注 `provisional=true` 的诊断报告。 |
-| `--output` | - | `aggregate` | `None` | 指定融合报告输出 JSON 文件路径。 |
-
----
-
-## 常用评测场景示例 (Cookbook)
-
-#### 场景 1：五基准 12 题固定冒烟探活（真实 HTTP + 2 并发）
-```bash
-uv run membridge run -b all --smoke --server-url http://127.0.0.1:8002 -w 2
-```
-
-#### 场景 2：打印有效脱敏配置快照核对模型与 Prompt 来源
-```bash
-uv run membridge run -b beam --print-config
-```
-
-#### 场景 3：单基准全量高并发正式评测
-```bash
-uv run membridge run \
-  -b locomo \
-  --server-url http://127.0.0.1:8002 \
-  --server-method my-memory --server-version v1.0 \
-  -w 10
-```
-
-#### 场景 4：离线重答并重评分（不调用外部记忆服务）
-```bash
-uv run membridge answer --run-dir outputs/locomo_http
-uv run membridge eval --run-dir outputs/locomo_http --metrics f1,llm_judge
-```
-
-#### 场景 5：显式聚合五套完整结果生成 6 类微平均报告
-```bash
-uv run membridge aggregate \
-  --runs outputs/r_locomo outputs/r_longmemeval outputs/r_beam outputs/r_membench outputs/r_halumem \
-  --output outputs/suite_fusion.json
-```
+| 参数 (Option) | 适用子命令 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `--metrics` | `run`, `eval` | 各基准 profile 默认指标 | 逗号分隔指标（`f1`, `exact_match`, `llm_judge`）。 |
+| `--mock-llm` | `run`, `query`, `answer` | `False` | 离线确定性 `FakeAnswerLLMClient`（标记 `is_mock=true`，不可入正式聚合）。 |
+| `--run-dir` | `answer`, `eval` | **必填** | 目标实验目录路径。 |
+| `--runs` | `aggregate` | **必填** | 显式传入的待聚合单基准运行目录列表。 |
+| `--diagnostic` | `aggregate` | `False` | 允许为不完整/`mock`/`smoke`/子集/不兼容运行生成标注 `provisional=true` 的诊断视图。 |
+| `--output` | `aggregate` | `None` | 指定融合报告输出 JSON 文件路径。 |
+| `-c`, `-q`, `--max-sessions`, `--max-turns` *(隐藏调试参数)* | `run`, `ingest`, `query` | `None` | 局部截断数据集（自动标记 `dataset_was_truncated=true`，严禁用于正式融合）。 |

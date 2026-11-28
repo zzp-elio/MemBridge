@@ -22,7 +22,13 @@ from memory_benchmark.core import (
 )
 from memory_benchmark.reporting.native import _aggregate_answer_usage
 from memory_benchmark.runners.evaluation import calculate_score_statistics
-from memory_benchmark.storage import ExperimentPaths, atomic_write_json, read_jsonl
+from memory_benchmark.runners.prediction import compute_question_set_sha256_from_public_records
+from memory_benchmark.storage import (
+    ExperimentPaths,
+    atomic_write_json,
+    file_sha256,
+    read_jsonl,
+)
 
 _VALID_CAPABILITIES = tuple(UnifiedCapability)
 _VALID_CAPABILITY_VALUES = frozenset(cap.value for cap in _VALID_CAPABILITIES)
@@ -34,13 +40,14 @@ def aggregate_suite_runs(
     project_root: str | Path = ".",
     allow_diagnostic: bool = False,
     output_path: str | Path | None = None,
+    suite_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """验证并聚合适配 `configs/suite.yaml` 的五基准逐题分数，生成 6 类融合报告。"""
     if not run_dirs:
         raise ConfigurationError("aggregate requires at least one explicit --runs directory")
 
     app_cfg = load_app_config(project_root)
-    suite_cfg = load_suite_config(project_root)
+    suite_cfg = load_suite_config(project_root, suite_path=suite_path)
 
     loaded_runs: list[dict[str, Any]] = []
     seen_benchmarks: set[str] = set()
@@ -208,6 +215,32 @@ def aggregate_suite_runs(
     return report
 
 
+def _index_unique_jsonl(
+    path: Path,
+    *,
+    bench_name: str,
+    artifact_name: str,
+    allow_empty: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    if not path.is_file():
+        raise ConfigurationError(f"{bench_name}: required artifact '{artifact_name}' missing: {path}")
+    records = read_jsonl(path)
+    if not records and not allow_empty:
+        raise ConfigurationError(f"{bench_name}: required artifact '{artifact_name}' is empty: {path}")
+    indexed: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        raw_qid = rec.get("question_id")
+        if not isinstance(raw_qid, str) or not raw_qid.strip():
+            raise ConfigurationError(f"{bench_name}: record in {artifact_name} missing question_id")
+        qid = raw_qid.strip()
+        if qid in indexed:
+            raise ConfigurationError(
+                f"{bench_name}: Duplicate question '{qid}' in {artifact_name} ({path})"
+            )
+        indexed[qid] = rec
+    return records, indexed
+
+
 def _load_and_validate_single_run(
     *,
     run_dir: Path,
@@ -245,20 +278,153 @@ def _load_and_validate_single_run(
         )
 
     eval_summary = json.loads(eval_summary_path.read_text(encoding="utf-8"))
-    score_records = read_jsonl(eval_scores_path)
-    if not score_records:
-        raise ConfigurationError(f"{bench_name}: primary score file is empty: {eval_scores_path}")
+    public_rows, public_by_id = _index_unique_jsonl(
+        paths.public_questions_path,
+        bench_name=bench_name,
+        artifact_name="public_questions",
+    )
+    _, private_by_id = _index_unique_jsonl(
+        paths.evaluator_private_labels_path,
+        bench_name=bench_name,
+        artifact_name="evaluator_private_labels",
+    )
+    score_records, score_by_id = _index_unique_jsonl(
+        eval_scores_path,
+        bench_name=bench_name,
+        artifact_name=f"answer_scores.{primary_metric}",
+    )
+
+    public_ids = set(public_by_id)
+    private_ids = set(private_by_id)
+    score_ids = set(score_by_id)
+    if public_ids != private_ids:
+        raise ConfigurationError(
+            f"{bench_name}: public_questions and evaluator_private_labels question_id sets do not match"
+        )
+    if not score_ids.issubset(public_ids):
+        extra = sorted(score_ids - public_ids)[:5]
+        raise ConfigurationError(
+            f"{bench_name}: score file contains unknown question_ids not in public_questions: {extra}"
+        )
 
     issues: list[str] = []
+    if score_ids != public_ids:
+        issues.append(
+            f"{bench_name}: answer_scores.{primary_metric}.jsonl covers {len(score_ids)}/{len(public_ids)} public_questions"
+        )
+
+    pred_rows: list[dict[str, Any]] = []
+    if paths.method_predictions_path.is_file():
+        pred_rows, pred_by_id = _index_unique_jsonl(
+            paths.method_predictions_path,
+            bench_name=bench_name,
+            artifact_name="method_predictions",
+            allow_empty=True,
+        )
+        pred_ids = set(pred_by_id)
+        if not pred_ids.issubset(public_ids):
+            extra = sorted(pred_ids - public_ids)[:5]
+            raise ConfigurationError(
+                f"{bench_name}: method_predictions contains unknown question_ids: {extra}"
+            )
+        if pred_ids != public_ids:
+            issues.append(
+                f"{bench_name}: method_predictions covers {len(pred_ids)}/{len(public_ids)} public_questions"
+            )
+    else:
+        issues.append(
+            f"{bench_name}: missing method_predictions.jsonl artifact: {paths.method_predictions_path}"
+        )
+
+    if paths.answer_prompts_path.is_file():
+        _, prompt_by_id = _index_unique_jsonl(
+            paths.answer_prompts_path,
+            bench_name=bench_name,
+            artifact_name="answer_prompts",
+            allow_empty=True,
+        )
+        prompt_ids = set(prompt_by_id)
+        if not prompt_ids.issubset(public_ids):
+            extra = sorted(prompt_ids - public_ids)[:5]
+            raise ConfigurationError(
+                f"{bench_name}: answer_prompts contains unknown question_ids: {extra}"
+            )
+        if prompt_ids != public_ids:
+            issues.append(
+                f"{bench_name}: answer_prompts covers {len(prompt_ids)}/{len(public_ids)} public_questions"
+            )
+    else:
+        issues.append(
+            f"{bench_name}: missing answer_prompts.prediction.jsonl artifact: {paths.answer_prompts_path}"
+        )
+
+    for qid in sorted(public_ids & score_ids):
+        if public_by_id[qid].get("capability") != score_by_id[qid].get("capability"):
+            raise ConfigurationError(
+                f"{bench_name}/{qid}: score capability disagrees with public_questions.jsonl"
+            )
+
+    computed_qsha = compute_question_set_sha256_from_public_records(public_rows)
+    manifest_qsha = manifest.get("question_set_sha256")
+    if not manifest_qsha:
+        issues.append(f"{bench_name}: manifest missing question_set_sha256 data identity")
+    elif manifest_qsha != computed_qsha:
+        issues.append(
+            f"{bench_name}: public_questions.jsonl SHA-256 differs from manifest question_set_sha256"
+        )
+    if spec.expected_question_set_sha256 and computed_qsha != spec.expected_question_set_sha256:
+        issues.append(
+            f"{bench_name}: question_set_sha256 differs from suite contract (subset or altered dataset)"
+        )
+
+    native_count = len(public_rows)
+    if manifest.get("expected_questions") is not None and int(manifest.get("expected_questions")) != native_count:
+        issues.append(
+            f"{bench_name}: manifest expected_questions={manifest.get('expected_questions')} "
+            f"!= public_questions count {native_count}"
+        )
+    if spec.expected_native_questions is not None and native_count != spec.expected_native_questions:
+        issues.append(
+            f"{bench_name}: native question count {native_count} != suite expected {spec.expected_native_questions}"
+        )
+    mapped_from_public = sum(
+        1
+        for row in public_rows
+        if row.get("capability") is not None
+        and str(row.get("capability")).strip() in _VALID_CAPABILITY_VALUES
+    )
+    if spec.expected_mapped_questions is not None and mapped_from_public != spec.expected_mapped_questions:
+        issues.append(
+            f"{bench_name}: mapped six-capability count {mapped_from_public} != suite expected {spec.expected_mapped_questions}"
+        )
+
     variant = str(manifest.get("benchmark_variant") or "default").strip()
     if variant != spec.variant:
         issues.append(f"{bench_name}: variant '{variant}' != suite expected '{spec.variant}'")
+    if bool(manifest.get("streaming", False)) != bool(spec.streaming):
+        issues.append(
+            f"{bench_name}: streaming={bool(manifest.get('streaming', False))} != suite expected {bool(spec.streaming)}"
+        )
     if bool(manifest.get("is_smoke")):
         issues.append(f"{bench_name}: smoke run (is_smoke=True) cannot enter formal aggregation")
+
     memory_server = manifest.get("memory_server")
     if not isinstance(memory_server, dict):
         issues.append(f"{bench_name}: manifest missing declared memory_server metadata")
         memory_server = {}
+    else:
+        declared_method = str(memory_server.get("declared_method") or "").strip()
+        declared_version = str(memory_server.get("declared_version") or "").strip()
+        if not declared_method or declared_method.lower() == "undeclared":
+            issues.append(
+                f"{bench_name}: memory_server.declared_method is '{declared_method or 'missing'}' "
+                "(formal report requires explicit --server-method)"
+            )
+        if not declared_version or declared_version.lower() == "undeclared":
+            issues.append(
+                f"{bench_name}: memory_server.declared_version is '{declared_version or 'missing'}' "
+                "(formal report requires explicit --server-version)"
+            )
 
     eval_proto = eval_summary.get("evaluation_protocol")
     if not isinstance(eval_proto, dict):
@@ -276,9 +442,6 @@ def _load_and_validate_single_run(
     if bool(manifest.get("dataset_was_truncated")):
         issues.append(f"{bench_name}: truncated subset cannot impersonate full suite run")
 
-    if not manifest.get("question_set_sha256"):
-        issues.append(f"{bench_name}: manifest missing question_set_sha256 data identity")
-
     shared_proto = manifest.get("shared_protocol")
     if not isinstance(shared_proto, dict) or not shared_proto.get("benchmark_profile"):
         issues.append(f"{bench_name}: manifest missing shared_protocol.benchmark_profile snapshot")
@@ -290,59 +453,123 @@ def _load_and_validate_single_run(
             f"failed_conversations={manifest.get('failed_conversations')}"
         )
 
-    if int(eval_summary.get("missing_questions") or 0) > 0:
+    live_stats = calculate_score_statistics(score_records)
+    if live_stats["missing_prediction_count"] > 0 or int(eval_summary.get("missing_questions") or 0) > 0:
         issues.append(
-            f"{bench_name}: missing_questions={eval_summary.get('missing_questions')}"
+            f"{bench_name}: missing_prediction_count={live_stats['missing_prediction_count']} "
+            f"(summary missing_questions={eval_summary.get('missing_questions', 0)})"
         )
 
     if (
-        bool(eval_summary.get("provisional"))
+        live_stats["provisional"]
+        or live_stats["undecidable_count"] > 0
+        or live_stats["judge_error_count"] > 0
+        or bool(eval_summary.get("provisional"))
         or int(eval_summary.get("undecidable_count") or 0) > 0
         or int(eval_summary.get("judge_error_count") or 0) > 0
     ):
         issues.append(
-            f"{bench_name}: contains provisional UNDECIDABLE ({eval_summary.get('undecidable_count', 0)}) "
-            f"or JUDGE_ERROR ({eval_summary.get('judge_error_count', 0)}) verdicts"
+            f"{bench_name}: contains provisional UNDECIDABLE ({live_stats['undecidable_count']}) "
+            f"or JUDGE_ERROR ({live_stats['judge_error_count']}) verdicts"
         )
 
-    manifest_pred_sha = manifest.get("prediction_file_sha256")
-    eval_pred_sha = eval_summary.get("prediction_file_sha256")
-    if manifest_pred_sha and eval_pred_sha and manifest_pred_sha != eval_pred_sha:
-        issues.append(
-            f"{bench_name}: evaluation scores are stale relative to updated predictions (re-run eval)"
+    if paths.method_predictions_path.is_file():
+        actual_pred_sha = file_sha256(paths.method_predictions_path)
+        manifest_pred_sha = manifest.get("prediction_file_sha256")
+        eval_pred_sha = eval_summary.get("prediction_file_sha256")
+        stage_eval_sha = (
+            (((manifest.get("stages") or {}).get("eval") or {}).get(primary_metric) or {}).get("prediction_file_sha256")
         )
+        if not manifest_pred_sha or manifest_pred_sha != actual_pred_sha:
+            issues.append(
+                f"{bench_name}: manifest prediction_file_sha256 is missing or stale relative to method_predictions.jsonl"
+            )
+        if not eval_pred_sha or eval_pred_sha != actual_pred_sha:
+            issues.append(
+                f"{bench_name}: evaluation scores are stale or mismatched relative to method_predictions.jsonl on disk (re-run eval)"
+            )
+        if stage_eval_sha and stage_eval_sha != actual_pred_sha:
+            issues.append(
+                f"{bench_name}: manifest eval stage prediction_file_sha256 is stale relative to method_predictions.jsonl"
+            )
 
-    # 检查单 Benchmark 的有效语义配置是否遵循当前 suite/profile 协议（允许全体切换同一 model，但 Prompt 与预算不得单独漂移）
+    # 检查单 Benchmark 的有效语义配置是否遵循当前 suite/profile 协议（优先取实际 stage 快照）
     bench_prof_snapshot = shared_proto.get("benchmark_profile") or {}
+    stages_dict = manifest.get("stages") if isinstance(manifest.get("stages"), dict) else {}
+    answer_stage = stages_dict.get("answer") or stages_dict.get("query") or {}
+    if not isinstance(answer_stage, dict):
+        answer_stage = {}
+    stage_eval_proto = ((stages_dict.get("eval") or {}).get(primary_metric) or {}).get("evaluation_protocol")
+    if isinstance(stage_eval_proto, dict) and stage_eval_proto and eval_proto and stage_eval_proto != eval_proto:
+        issues.append(
+            f"{bench_name}: manifest eval stage evaluation_protocol disagrees with summary.{primary_metric}.json"
+        )
+
     expected_prof = app_cfg.profile(bench_name)
-    if bench_prof_snapshot:
-        if (
-            bench_prof_snapshot.get("answer_prompt_sha256")
-            and bench_prof_snapshot.get("answer_prompt_sha256") != expected_prof.prompts.answer_prompt_sha256()
-        ):
-            issues.append(f"{bench_name}: answer_prompt_sha256 differs from agreed benchmark profile")
-        ans_snap = bench_prof_snapshot.get("answer_llm") or {}
-        if ans_snap:
-            for field_name in ("temperature", "max_tokens", "max_context_tokens"):
-                if ans_snap.get(field_name) != getattr(expected_prof.answer_llm, field_name):
-                    issues.append(
-                        f"{bench_name}: answer_llm.{field_name}={ans_snap.get(field_name)!r} "
-                        f"differs from suite profile {getattr(expected_prof.answer_llm, field_name)!r}"
-                    )
+    effective_answer_prompt_sha = (
+        answer_stage.get("answer_prompt_sha256")
+        or bench_prof_snapshot.get("answer_prompt_sha256")
+    )
+    if (
+        answer_stage.get("answer_prompt_sha256")
+        and bench_prof_snapshot.get("answer_prompt_sha256")
+        and answer_stage.get("answer_prompt_sha256") != bench_prof_snapshot.get("answer_prompt_sha256")
+    ):
+        issues.append(f"{bench_name}: offline answer_prompt_sha256 drifted from manifest benchmark profile")
+    if effective_answer_prompt_sha != expected_prof.prompts.answer_prompt_sha256():
+        issues.append(f"{bench_name}: answer_prompt_sha256 differs from agreed benchmark profile")
+
+    effective_answer_llm = dict(answer_stage.get("answer_llm") or bench_prof_snapshot.get("answer_llm") or {})
+    if not effective_answer_llm:
+        issues.append(f"{bench_name}: missing answer_llm semantic configuration snapshot")
+    else:
+        for field_name in ("temperature", "max_tokens", "max_context_tokens"):
+            if effective_answer_llm.get(field_name) != getattr(expected_prof.answer_llm, field_name):
+                issues.append(
+                    f"{bench_name}: answer_llm.{field_name}={effective_answer_llm.get(field_name)!r} "
+                    f"differs from suite profile {getattr(expected_prof.answer_llm, field_name)!r}"
+                )
+
+    effective_judge_llm = dict(eval_proto.get("judge_llm") or bench_prof_snapshot.get("judge_llm") or {})
+    if primary_metric == "llm_judge":
+        if eval_proto.get("evaluator_class") != "LLMJudgeEvaluator" or bool(eval_proto.get("deterministic")):
+            issues.append(f"{bench_name}: primary metric 'llm_judge' must use non-deterministic LLMJudgeEvaluator")
+        expected_mode = "rubric" if bench_name == "beam" else "binary"
+        if eval_proto.get("evaluator_mode") != expected_mode:
+            issues.append(
+                f"{bench_name}: evaluator_mode={eval_proto.get('evaluator_mode')!r} != expected {expected_mode!r}"
+            )
+        expected_per_rubric = bench_name == "beam"
+        if eval_proto.get("per_rubric") is not expected_per_rubric:
+            issues.append(
+                f"{bench_name}: per_rubric={eval_proto.get('per_rubric')!r} != expected {expected_per_rubric!r}"
+            )
+        expected_event_ordering = bench_name == "beam"
+        if eval_proto.get("compute_event_ordering") is not expected_event_ordering:
+            issues.append(
+                f"{bench_name}: compute_event_ordering={eval_proto.get('compute_event_ordering')!r} "
+                f"!= expected {expected_event_ordering!r}"
+            )
         recorded_judge_sha = (
             eval_proto.get("judge_prompt_sha256")
             or bench_prof_snapshot.get("judge_prompt_sha256")
         )
-        if primary_metric == "llm_judge" and recorded_judge_sha != expected_prof.prompts.judge_prompt_sha256():
+        if recorded_judge_sha != expected_prof.prompts.judge_prompt_sha256():
             issues.append(f"{bench_name}: judge_prompt_sha256 differs from agreed benchmark profile")
-        judge_snap = eval_proto.get("judge_llm") or bench_prof_snapshot.get("judge_llm") or {}
-        if primary_metric == "llm_judge" and judge_snap:
+        if not effective_judge_llm:
+            issues.append(f"{bench_name}: missing judge_llm semantic configuration snapshot")
+        else:
             for field_name in ("temperature", "max_tokens", "max_context_tokens"):
-                if judge_snap.get(field_name) != getattr(expected_prof.judge_llm, field_name):
+                if effective_judge_llm.get(field_name) != getattr(expected_prof.judge_llm, field_name):
                     issues.append(
-                        f"{bench_name}: judge_llm.{field_name}={judge_snap.get(field_name)!r} "
+                        f"{bench_name}: judge_llm.{field_name}={effective_judge_llm.get(field_name)!r} "
                         f"differs from suite profile {getattr(expected_prof.judge_llm, field_name)!r}"
                     )
+    else:
+        if eval_proto.get("metric_name") != primary_metric or not bool(eval_proto.get("deterministic", True)):
+            issues.append(
+                f"{bench_name}: deterministic primary metric '{primary_metric}' evaluation_protocol mismatch"
+            )
 
     pred_summary = (
         json.loads(paths.summary_path.read_text(encoding="utf-8"))
@@ -350,8 +577,8 @@ def _load_and_validate_single_run(
         else {}
     )
     eff = dict(pred_summary.get("efficiency_metrics") or {})
-    if paths.method_predictions_path.is_file():
-        usage = _aggregate_answer_usage(read_jsonl(paths.method_predictions_path))
+    if pred_rows:
+        usage = _aggregate_answer_usage(pred_rows)
         if usage:
             eff["answer_llm_usage"] = usage
 
@@ -365,6 +592,8 @@ def _load_and_validate_single_run(
         "memory_server": memory_server,
         "shared_protocol": shared_proto,
         "eval_protocol": eval_proto,
+        "effective_answer_llm": effective_answer_llm,
+        "effective_judge_llm": effective_judge_llm,
         "eval_summary": eval_summary,
         "score_records": score_records,
         "efficiency_metrics": eff,
@@ -380,13 +609,10 @@ def _check_cross_run_compatibility(loaded_runs: list[dict[str, Any]]) -> list[st
     ref_server = ref["memory_server"]
     ref_shared = ref["shared_protocol"].get("shared_global") or {}
     ref_proto_ver = ref["shared_protocol"].get("protocol_version")
-    ref_answer_llm = (ref["shared_protocol"].get("benchmark_profile") or {}).get("answer_llm") or {}
-    ref_judge_models = [
-        (r["eval_protocol"].get("judge_llm") or (r["shared_protocol"].get("benchmark_profile") or {}).get("judge_llm") or {})
-        for r in loaded_runs
-        if r["primary_metric"] == "llm_judge"
-    ]
-    ref_judge = ref_judge_models[0] if ref_judge_models else {}
+    ref_answer_llm = ref["effective_answer_llm"] or {}
+    judge_runs = [r for r in loaded_runs if r["primary_metric"] == "llm_judge"]
+    ref_judge_run = judge_runs[0] if judge_runs else None
+    ref_judge = ref_judge_run["effective_judge_llm"] if ref_judge_run else {}
 
     for run_info in loaded_runs[1:]:
         bench = run_info["benchmark_name"]
@@ -402,24 +628,24 @@ def _check_cross_run_compatibility(loaded_runs: list[dict[str, Any]]) -> list[st
         if (run_info["shared_protocol"].get("shared_global") or {}) != ref_shared:
             issues.append(f"{bench}: shared_global baseline differs from {ref['benchmark_name']}")
 
-        ans_llm = (run_info["shared_protocol"].get("benchmark_profile") or {}).get("answer_llm") or {}
-        if ans_llm.get("model") != ref_answer_llm.get("model") or ans_llm.get("base_url") != ref_answer_llm.get("base_url"):
-            issues.append(
-                f"{bench}: answer_llm model/base_url ({ans_llm.get('model')}) differs from "
-                f"{ref['benchmark_name']} ({ref_answer_llm.get('model')})"
-            )
-
-        if run_info["primary_metric"] == "llm_judge" and ref_judge:
-            j_llm = (
-                run_info["eval_protocol"].get("judge_llm")
-                or (run_info["shared_protocol"].get("benchmark_profile") or {}).get("judge_llm")
-                or {}
-            )
-            if j_llm.get("model") != ref_judge.get("model") or j_llm.get("temperature") != ref_judge.get("temperature"):
+        ans_llm = run_info["effective_answer_llm"] or {}
+        for field_name in ("base_url", "model", "temperature", "max_context_tokens"):
+            if ans_llm.get(field_name) != ref_answer_llm.get(field_name):
                 issues.append(
-                    f"{bench}: actual judge_llm ({j_llm.get('model')}, temp={j_llm.get('temperature')}) "
-                    f"conflicts with suite judge_llm ({ref_judge.get('model')}, temp={ref_judge.get('temperature')})"
+                    f"{bench}: answer_llm.{field_name} ({ans_llm.get(field_name)!r}) differs from "
+                    f"{ref['benchmark_name']} ({ref_answer_llm.get(field_name)!r})"
                 )
+
+    if ref_judge_run is not None:
+        for run_info in judge_runs[1:]:
+            bench = run_info["benchmark_name"]
+            j_llm = run_info["effective_judge_llm"] or {}
+            for field_name in ("base_url", "model", "temperature", "max_tokens", "max_context_tokens"):
+                if j_llm.get(field_name) != ref_judge.get(field_name):
+                    issues.append(
+                        f"{bench}: judge_llm.{field_name} ({j_llm.get(field_name)!r}) conflicts with "
+                        f"{ref_judge_run['benchmark_name']} ({ref_judge.get(field_name)!r})"
+                    )
 
     return issues
 

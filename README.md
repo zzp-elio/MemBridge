@@ -27,8 +27,8 @@ The system is logically partitioned into three decoupled tiers:
 
 MemBridge cleanly separates **Independent Benchmark Evaluation** from **Cross-Benchmark Fusion**:
 
-- **Independent Native Mode** (`reporting/native.py`): Retains all native categories and metrics according to verified upstream scope (for example, LoCoMo categories 1–4 excluding unlabelled adversarial category 5, BEAM 3-tier rubric 0/0.5/1.0, MemBench A/B/C/D `ExactMatch`, LongMemEval including `_abs` abstention & `task_averaged_score`, and HaluMem QA-only streaming). Unmapped questions remain in native reports.
-- **6-Capability Fusion Mode** (`configs/suite.yaml` + `reporting/fusion.py`): Explicitly aggregates complete, protocol-compatible runs across all 5 benchmarks, filters to mapped questions, enforces `(benchmark, variant, question_id)` uniqueness and 0..1 scoring, and computes a **pooled per-question micro average** rather than an unweighted average of 5 dataset means. Official aggregation refuses `smoke`, `mock`, truncated subsets, incomplete runs, or mismatched judge/answer/server declarations.
+- **Independent Native Mode** (`reporting/native.py`): Retains all official benchmark categories and metrics per verified upstream scope (LoCoMo categories 1–4 excluding adversarial category 5; BEAM per-rubric 0/0.5/1.0 judging plus separate `event_ordering` alignment/Kendall `tau_norm` metrics; MemBench 11-category `ExactMatch`; LongMemEval including `_abs` abstention, `task_averaged_score`, and `abstention_accuracy`; HaluMem QA-only streaming). **Independent native reports do not output 6-capability breakdowns or scores**—they report native categories, official metrics, and black-box efficiency only (per-question `capability` tags remain recorded in `public_questions.jsonl` and `answer_scores.<metric>.jsonl`).
+- **6-Capability Fusion Mode** (`configs/suite.yaml` + `reporting/fusion.py`): Explicitly aggregates complete, protocol-compatible runs across all 5 suite benchmarks (**9,307** native / **5,776** mapped questions in default `configs/suite.yaml`), filters to mapped questions (1 vote per question, keeping BEAM question-level mean weight equal), enforces artifact/ID/SHA-256 integrity and `0..1` scale, and computes a **pooled per-question micro average**. Formal aggregation rejects `smoke`, `mock`, truncated subsets, `undeclared` server metadata, stale disk prediction hashes, incomplete runs, or mismatched Answer/Judge/server configurations.
 
 | Capability | What a Correct Answer Requires | Representative Benchmark Tasks |
 | :--- | :--- | :--- |
@@ -42,7 +42,7 @@ MemBridge cleanly separates **Independent Benchmark Evaluation** from **Cross-Be
 > **Excluded from 6-Capability Fusion (Preserved in Native Reports)**: LoCoMo category 3 open-domain common-sense questions, BEAM contradiction/instruction/summarization tasks, MemBench `highlevel`/`noisy`/`post_processing`, and HaluMem `Memory Conflict` / `Generalization & Application`.
 
 **Unified Evaluation Judge Matrix**:
-MemBridge provides three cohesive evaluators: **Exact String Match (`ExactMatch`)**, **Token-Level Overlap (`F1`)**, and a typed Pydantic dual-schema **`LLMJudge`** (`binary` for binary benchmarks and `rubric` 0/0.5/1.0 for BEAM). When essential context or temporal anchors are missing, the judge outputs `UNDECIDABLE`, excluding it from the scorable mean while tracking `scoring_coverage` and marking the summary `provisional=true`.
+MemBridge provides three cohesive evaluators: **Exact String Match (`ExactMatch`)**, **Token-Level Overlap (`F1`)**, and a typed Pydantic dual-schema **`LLMJudge`** (`binary` for LoCoMo/LongMemEval/HaluMem, and `rubric` with per-rubric averaging 0/0.5/1.0 plus separate `event_ordering` alignment/Kendall $\tau_{\text{norm}}$ metrics for BEAM). When essential context or temporal anchors are missing, the judge outputs `UNDECIDABLE`, excluding it from the scorable mean while tracking `scoring_coverage` and marking the summary `provisional=true`.
 
 ---
 
@@ -248,75 +248,64 @@ Concurrent workers schedule independent conversations. Every request sent to the
 MemBridge and the memory system under test communicate via decoupled HTTP APIs:
 The client orchestrates evaluation workloads (Ingest, Retrieve, and Scoring), while the memory system runs as an independent HTTP server.
 
-### 1. Install uv & Initialize Environment
-
-We recommend [uv](https://docs.astral.sh/uv/) for high-speed dependency management:
+### 1. Install `uv` & Sync Dependencies
 
 ```bash
-# 1. Install uv (if not already installed)
-# macOS / Linux:
+# Install uv if needed (macOS / Linux)
 curl -LsSf https://astral.sh/uv/install.sh | sh
-# Or via Homebrew:
-# brew install uv
 
-# 2. Sync dependencies into virtual environment
+# Runtime dependencies (includes `datasets` for BEAM Arrow datasets)
 uv sync
+
+# Or include pytest/dev tools for running offline automated tests
+uv sync --group dev
 ```
 
-### 2. Configure Environment Variables
+### 2. Configure `.env` & Verify Redacted Config
 
-Copy `.env.example` to `.env` to configure LLM parameters for answer generation and evaluation:
+Copy `.env.example` to `.env` and fill in your OpenAI-compatible Chat Completions endpoint (`API_KEY` is read from `.env` or environment variables and is never written into `manifest.json`, summaries, or logs):
 
 ```bash
 cp .env.example .env
 ```
 
-Set the required variables in `.env` (compatible with OpenAI `/v1/chat/completions` or any compatible proxy):
-
 ```bash
 API_KEY=your_api_key_here
 BASE_URL=https://api.openai.com/v1
 MODEL_NAME=gpt-4o-mini
+# Optional role-specific overrides (ANSWER_MODEL / JUDGE_MODEL, etc.)
+# Optional bearer token if your Memory Server checks Authorization headers:
+# MEMORY_SERVER_TOKEN=
 ```
 
-### 3. Benchmark data
+Verify effective resolved config (with `api_key` redacted as `***REDACTED***`) without sending any network request:
 
-Benchmark files are not tracked in this Git repository. Download them into `data/` at the project root.
+```bash
+uv run membridge run -b beam --print-config
+```
+
+### 3. Benchmark Data (For Full Runs)
+
+Benchmark datasets are excluded from Git and placed under `data/`. (If you only want to run the built-in `--smoke` connectivity check first, you can skip downloading `data/`.)
 
 Dataset repository: [https://huggingface.co/datasets/BuptZZP/agentmemorybench-data](https://huggingface.co/datasets/BuptZZP/agentmemorybench-data)
-
-Log in to Hugging Face (acceptance of dataset terms is automatic with no manual wait):
 
 ```bash
 pip install -U huggingface_hub
 hf auth login
+
+# Option A: Download specific benchmarks on demand
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "locomo/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "longmemeval/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "BEAM/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "membench/**" --local-dir data
+hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "halumem/**" --local-dir data
+
+# Option B: Full suite download (~5.6 GB)
+# hf download BuptZZP/agentmemorybench-data --repo-type dataset --local-dir data
 ```
 
-#### Download Options
-
-- **Option A: Fast on-demand download for specific benchmarks (Recommended)**:
-  Download only what you need without pulling the full ~5.6 GB repository:
-  ```bash
-  # LoCoMo only (~2.7 MB, instant download, ideal for smoke tests)
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "locomo/**" --local-dir data
-
-  # MemBench only (~625 MB, 0-10k & 100k trajectories)
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "membench/**" --local-dir data
-
-  # HaluMem only (~134 MB)
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "halumem/**" --local-dir data
-
-  # LongMemEval (~2.8 GB) or BEAM (~1.2 GB)
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "longmemeval/**" --local-dir data
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --include "BEAM/**" --local-dir data
-  ```
-
-- **Option B: Full dataset download (~5.6 GB total)**:
-  ```bash
-  hf download BuptZZP/agentmemorybench-data --repo-type dataset --local-dir data
-  ```
-
-Run commands from the project root, or pass `--project-root`. Adapters read these paths:
+Run commands from the project root (or pass `--project-root`). Adapters read:
 
 ```text
 data/locomo/locomo10.json
@@ -332,150 +321,204 @@ data/membench/Membenchdata/data2test/0-10k/
 data/membench/Membenchdata/data2test/100k/
 ```
 
-All five primary benchmarks (`locomo`, `longmemeval`, `membench`, `halumem`, `BEAM`) are hosted in the dataset repository. Integrity checksums can be verified via `cd data && shasum -a 256 -c checksums.sha256`. Do not commit `data/` to Git. Each upstream dataset keeps its original license.
+Verify checksums via `cd data && shasum -a 256 -c checksums.sha256`. Do not commit `data/` to Git. Each upstream dataset retains its original license.
 
 ---
 
-### 4. Running Evaluations
+### 4. Output Directory Layout (`outputs/<run_id>/`)
 
-#### ⚡ 30-Second Quickstart (Try MemBridge with Built-in Reference Server)
+Every run isolates outputs inside its own `outputs/<run_id>/` directory. Occupying an existing directory with `run` or `ingest` is **refused** to prevent overwriting prior results (only `query` reuses an existing `ingest` directory):
 
-You don't need any complex external framework or Docker setup to see MemBridge in action. Launch the zero-dependency reference memory server and run an instant evaluation:
-
-```bash
-# Terminal 1: Start the reference memory server (pure standard library, 0 dependencies)
-python examples/memory_server.py --port 8000
-
-# Terminal 2: Run the curated 5-benchmark 12-question smoke test (requires API_KEY in .env)
-uv run membridge run -b all --smoke --server-url http://127.0.0.1:8000
+```text
+outputs/<run_id>/
+├── manifest.json                         # Dataset/question SHA-256, stage snapshots, redacted protocol
+├── checkpoints/
+│   └── conversation_status.json          # Per-conversation completion/failure state
+├── artifacts/
+│   ├── public_questions.jsonl            # Method-visible questions + category + capability tags
+│   ├── evaluator_private_labels.jsonl    # Private gold answers, BEAM rubrics, HaluMem key points
+│   ├── answer_prompts.prediction.jsonl   # Saved formatted_memory & exact rendered Answer prompts
+│   ├── method_predictions.jsonl          # Generated answers & answer_llm_usage token stats
+│   └── answer_scores.<metric>.jsonl      # Per-question score, verdict, rubric_results, event_ordering_metrics
+├── summaries/
+│   ├── summary.json                      # Black-box ingest/retrieve latency & context token stats
+│   ├── summary.<metric>.json             # Primary metric summary, native category breakdown, prediction SHA-256
+│   └── native_report.<metric>.json       # Independent native report (no 6-capability summary breakdown)
+└── logs/
+    └── events.jsonl                      # Desensitized event log & failure trace
 ```
 
-#### Option A: One-Click Fast Smoke Test (Curated 12-Question Suite)
+When running `-b all`, MemBridge creates one child directory per suite benchmark (`outputs/<suite_run_id>__<benchmark>/`) plus the suite fusion report `outputs/<suite_run_id>_aggregate.json`.
 
-After starting your Memory Server and setting `.env`, run the curated smoke fixtures across LoCoMo (2 Qs), LongMemEval (5 Qs), BEAM (2 Qs), MemBench (1 Q), and HaluMem (2 Qs):
+---
 
-```bash
-uv run membridge run -b all --smoke --server-url http://127.0.0.1:8002 -w 2
-```
+### 5. Scenario-Based Usage Workflows
 
-> **What `--smoke` does**: Uses the packaged raw-format fixtures under [`src/memory_benchmark/fixtures/smoke/`](src/memory_benchmark/fixtures/smoke/data/locomo/locomo10.json) (~12 questions, 14 ingest calls, 12 Answer calls, 11 Judge calls + 1 EM under default metrics). Smoke runs use dedicated `smoke_*` run IDs and are marked `formal_eligible=false` so they never mix into formal fused scores.
+#### Scenario 1: Curated 5-Benchmark Smoke Test (Connectivity & Protocol Check)
 
-#### Option B: Full Production Evaluation (Single Benchmark or Full Suite)
-
-Specify your server endpoint and self-declared system metadata via `--server-method` / `--server-version`:
+- **Prerequisites**: Running Memory Server implementing `/ingest` and `/retrieve` (below uses the zero-dependency [`examples/memory_server.py`](examples/memory_server.py)), plus valid LLM credentials in `.env`.
+- **Expected External Calls**: Uses [`src/memory_benchmark/fixtures/smoke/`](src/memory_benchmark/fixtures/smoke/data/locomo/locomo10.json) across 10 conversations / 12 questions (`14` `/ingest` + `12` `/retrieve` + `12` Answer LLM + `13` JSON Judge calls [LoCoMo uses `f1,llm_judge`; MemBench uses `exact_match`; BEAM has 4 per-rubric items] + up to `2 * answer_lines` plain-text `event_ordering` alignment LLM calls).
+- **Important**: Smoke results set `is_smoke=true` and `formal_eligible=false` and cannot enter formal `aggregate`. Also note [`examples/memory_server.py`](examples/memory_server.py) stores memories in RAM only (not persisted across server restarts).
 
 ```bash
-# Single benchmark with native metrics from configs/benchmarks/locomo.yaml
-uv run membridge run \
-  -b locomo \
-  --server-url http://127.0.0.1:8002 \
-  --server-method my-mem --server-version v1.0
+# Terminal 1: Start the dependency-free reference Memory Server
+uv run python examples/memory_server.py --port 8000
 
-# Or run all 5 suite benchmarks sequentially and produce the fused 6-capability report
+# Terminal 2: Run curated 5-benchmark smoke suite (w=2 concurrent conversations)
 uv run membridge run \
   -b all \
-  --server-url http://127.0.0.1:8002 \
+  --smoke \
+  -u http://127.0.0.1:8000 \
+  --server-method reference-echo --server-version demo-v1 \
+  -w 2 \
+  --run-id smoke_demo_01
+```
+
+Inspect outputs at `outputs/smoke_demo_01__locomo/summaries/native_report.f1.json` (and `__longmemeval`, `__beam`, `__membench`, `__halumem`) and `outputs/smoke_demo_01_aggregate.json`.
+
+#### Scenario 2: Formal Single-Benchmark Evaluation
+
+- **Prerequisites**: Target dataset downloaded in `data/`; production Memory Server running; non-`undeclared` `--server-method` and `--server-version` provided (mandatory if the run will later enter formal `aggregate`).
+- **Concurrency Note**: Increasing `-w` improves wall-clock speed across conversations, but concurrent server contention alters measured `ingest_latency_ms` / `retrieve_latency_ms`.
+
+```bash
+uv run membridge run \
+  -b locomo \
+  -u http://127.0.0.1:8002 \
   --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_locomo_v1
+```
+
+#### Scenario 3: Full 5-Benchmark Suite (`run -b all`)
+
+- **Behavior**: Runs `locomo`, `longmemeval`, `beam`, `membench`, and `halumem` sequentially from [`configs/suite.yaml`](configs/suite.yaml) (never skips or reuses unrelated historical directories) and automatically generates `outputs/<run_id>_aggregate.json`.
+- **Cost Warning**: Full suite covers **9,307** native questions (**5,776** mapped into 6-capability fusion) using real Answer and Judge LLMs; validate connectivity with `--smoke` first.
+
+```bash
+uv run membridge run \
+  -b all \
+  -u http://127.0.0.1:8002 \
+  --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_suite_v1
+```
+
+#### Scenario 4: Staged `ingest` -> `query` -> `eval` (Static Benchmarks Only)
+
+Useful when session ingestion is expensive and you want to separate ingestion (`ingest`), retrieval + answering (`query`), and Judge scoring (`eval`):
+
+- **Supported Benchmarks**: Static benchmarks (`locomo`, `longmemeval`, `beam`, `membench`) ONLY.
+- **Streaming Exception (`halumem`)**: `halumem` requires strict interleaved `ingest -> retrieve` causality per `after_session_id` and **rejects `ingest` and `query`** before launch; use `membridge run -b halumem ...`.
+- **Responsibility Boundary**: MemBridge verifies local `manifest.json`, `checkpoints/conversation_status.json`, `provider_method`, `dataset_sha256` (Session/Turn contents + timestamps + Question/options), and `question_set_sha256`. **Persisting and keeping the remote Memory Server state alive between `ingest` and `query` is the user/server's responsibility** (MemBridge does not probe or auto-recover server state).
+- **Declaration Inheritance & URL Warning**: If `query` omits `--server-method` / `--server-version`, it inherits the `ingest` declaration automatically; passing a conflicting explicit declaration raises `ConfigurationError`. If `--server-url` differs from `ingest`, `query` emits a warning to `stderr` without blocking.
+
+```bash
+# Stage 1: Ingest static conversation history (0 Answer / 0 Judge LLM calls)
+uv run membridge ingest \
+  -b beam \
+  -u http://127.0.0.1:8002 \
+  --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_beam_staged
+
+# Stage 2: Query persisted Memory Server & generate answers (reuses same --run-id; inherits declarations)
+uv run membridge query \
+  -b beam \
+  -u http://127.0.0.1:8002 \
+  -w 4 \
+  --run-id mymem_beam_staged
+
+# Stage 3: Score offline & produce native report (0 Memory Server calls)
+uv run membridge eval \
+  --run-dir outputs/mymem_beam_staged \
   -w 4
 ```
 
-#### Option C: Decoupled Multi-Phase Execution & Offline Reuse
+#### Scenario 5: Offline Re-Answer (`answer`) & Offline Re-Evaluation (`eval`)
 
-When ingestion is expensive, or when iterating on Answer prompts/models or Judge scoring offline (note: `halumem` is streaming and rejects split `ingest`/`query`, though offline `answer`/`eval` still work):
+Re-run Answer LLM prompts/models or re-score predictions with **zero Memory Server calls** (works for both static runs and finished `halumem` runs). `eval` records the actual Judge config & current `prediction_file_sha256`; if you re-run `answer`, old scores become stale until you re-run `eval`:
 
 ```bash
-# Phase 1: Ingest static dialogue sessions into the memory server (no answering LLM calls)
-uv run membridge ingest -b locomo --run-id exp_locomo_01 --server-url http://127.0.0.1:8002
+# Re-generate answers offline from saved formatted_memory in artifacts/answer_prompts.prediction.jsonl
+uv run membridge answer --run-dir outputs/mymem_beam_staged -w 4
 
-# Phase 2: Retrieve with the same --run-id (verifies completed ingest + matching dataset first)
-uv run membridge query -b locomo --run-id exp_locomo_01 --server-url http://127.0.0.1:8002
+# Re-evaluate updated method_predictions.jsonl against private gold labels
+uv run membridge eval --run-dir outputs/mymem_beam_staged --metrics llm_judge -w 4
+```
 
-# Optional Offline Re-Answer: Reuse saved formatted_memory without touching Memory Server
-uv run membridge answer --run-dir outputs/exp_locomo_01
+#### Scenario 6: Explicit Cross-Suite Aggregation (`aggregate` vs `--diagnostic`)
 
-# Phase 3: Evaluate predictions offline and build native report
-uv run membridge eval --run-dir outputs/exp_locomo_01 --metrics f1,llm_judge
+Combine 5 explicitly chosen runs into a unified 6-capability pooled micro-average report:
 
-# Fusion Aggregation: Combine 5 explicit complete benchmark runs under the same shared protocol
+- **Formal Mode** (default): Requires all 5 [`configs/suite.yaml`](configs/suite.yaml) benchmarks (`locomo` 1540/1444, `longmemeval` 500/500, `beam` 400/280, `membench` 3400/1600, `halumem` 3467/1952), complete artifacts with unique matching IDs, verified `question_set_sha256` from `public_questions.jsonl`, fresh disk `file_sha256(method_predictions.jsonl)`, zero missing/`UNDECIDABLE`/`JUDGE_ERROR` items, non-`undeclared` `--server-method`/`--server-version`, and identical Answer/Judge/server semantic configuration.
+- **Diagnostic Mode (`--diagnostic`)**: Inspects partial/smoke/mock/single-benchmark runs with `formal_eligible=false`, `provisional=true`, and explicit `diagnostic_reasons`.
+
+```bash
+# Formal 6-capability pooled micro-average fusion report
 uv run membridge aggregate \
-  --runs outputs/run_locomo outputs/run_longmemeval outputs/run_beam outputs/run_membench outputs/run_halumem \
-  --output outputs/fusion_report.json
+  --runs outputs/mymem_locomo outputs/mymem_longmemeval outputs/mymem_beam outputs/mymem_membench outputs/mymem_halumem \
+  --output outputs/mymem_formal_fusion.json
+
+# Diagnostic inspection of smoke or partial runs
+uv run membridge aggregate \
+  --runs outputs/smoke_demo_01__locomo outputs/smoke_demo_01__beam \
+  --diagnostic \
+  --output outputs/smoke_diagnostic.json
+```
+
+#### Scenario 7: Hidden Debug / Subset Options (Diagnostic Sanity Checks Only)
+
+For local debugging on truncated real data, MemBridge provides hidden CLI flags (`argparse.SUPPRESS`): `-c` / `--max-conversations`, `-q` / `--max-questions` (alias `--max-questions-per-conversation`), `--max-sessions` (alias `--max-sessions-per-conversation`), and `--max-turns` (alias `--max-turns-per-session`). Any truncated run records `dataset_was_truncated: true` and `formal_eligible: false`, and is **rejected by formal `aggregate`**.
+
+```bash
+# Local zero-API sanity check on 1 LoCoMo conversation (diagnostic only)
+uv run membridge run \
+  -b locomo \
+  -c 1 -q 2 \
+  -u http://127.0.0.1:8000 \
+  --mock-llm \
+  --metrics f1 \
+  --run-id debug_subset_01
 ```
 
 ---
 
 ## CLI Reference
 
-MemBridge employs a **subcommand pipeline architecture**, keeping parameters and phase responsibilities decoupled:
-
 | Subcommand | Core Responsibility | Accesses Memory Server? |
 | :--- | :--- | :--- |
-| `run` *(default)* | End-to-end single benchmark or `-b all` full suite (`Ingest` $\rightarrow$ `Retrieve/Answer` $\rightarrow$ `Evaluate`) | Yes |
-| `ingest` | Phase 1: Ingest static session history (`locomo`, `longmemeval`, `beam`, `membench` only; streaming rejected) | Yes |
-| `query` | Phase 2: Verify prior `ingest` state and retrieve + answer static benchmarks | Yes |
-| `answer` | Offline re-answering using saved `formatted_memory` from `answer_prompts.prediction.jsonl` | No |
-| `eval` | Phase 3: Offline scoring (`summary.<metric>.json` + `native_report.<metric>.json`) tracking actual Judge config | No |
-| `aggregate` | Verify compatibility & coverage across explicit `--runs` and output 6-capability pooled micro-average report | No |
+| `run` *(default)* | End-to-end single benchmark or `-b all` full suite (`Ingest` -> `Retrieve/Answer` -> `Evaluate`) | Yes |
+| `ingest` | Phase 1: Ingest static session history (`locomo`, `longmemeval`, `beam`, `membench` only; `halumem` rejected) | Yes |
+| `query` | Phase 2: Verify prior `ingest` artifacts/hashes and retrieve + answer static benchmarks | Yes |
+| `answer` | Offline re-answering using saved `formatted_memory` in `answer_prompts.prediction.jsonl` | No |
+| `eval` | Phase 3: Offline scoring (`summary.<metric>.json` + `native_report.<metric>.json`) tracking actual Judge protocol | No |
+| `aggregate` | Verify integrity & protocol compatibility across explicit `--runs` and output 6-capability micro-average report | No |
 
 ### 1. Global, Connection & Data Options
 
 | Option | Short | Default | Choices / Example | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--benchmark` | `-b` | `locomo` | `locomo`, `longmemeval`, `halumem`, `beam`, `membench`, `all` (`run`) | Target benchmark or `all` for full 5-benchmark suite. |
-| `--variant` | `-V` | Profile default | e.g., `s_cleaned`, `100k`, `0_10k`, `medium` | Dataset variant for single-benchmark commands. |
+| `--variant` | `-V` | Profile default | `locomo10`, `s_cleaned`, `100k`, `0_10k`, `medium` | Dataset variant for single-benchmark commands (cannot combine with `-b all`). |
 | `--smoke` | - | `False` | Flag | Run curated packaged 5-benchmark raw smoke fixtures (`formal_eligible=false`). |
-| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | HTTP base URL of the Memory Server under test. |
-| `--server-method` | - | `undeclared` | String (e.g., `mem0`) | Caller-declared Memory Server name saved in `manifest.json` for compatibility checks. |
-| `--server-version` | - | `undeclared` | String (e.g., `v1.2`) | Caller-declared Memory Server version/config id saved in `manifest.json`. |
-| `--max-workers` | `-w` | `1` | Integer (e.g., `4`, `10`) | Concurrent conversation workers; outputs are persisted incrementally and merged deterministically. |
-| `--run-id` | - | Auto-generated unique id | String (e.g., `exp_locomo_01`) | Experiment id under `outputs/{run_id}/`. Occupied directories are refused (except `query` verifying prior `ingest`). |
-| `--timeout-seconds` | - | `1800` | Positive number | HTTP read timeout for ingest and retrieve. |
+| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | HTTP base URL of the Memory Server under test (`query` warns on `stderr` if changed). |
+| `--server-method` | - | `None` (`undeclared` on `run`/`ingest`; inherited on `query`) | String (e.g., `mem0`) | Caller-declared Memory Server name saved in `manifest.json` (formal `aggregate` rejects `undeclared`). |
+| `--server-version` | - | `None` (`undeclared` on `run`/`ingest`; inherited on `query`) | String (e.g., `v1.2`) | Caller-declared Memory Server version/config id saved in `manifest.json` (formal `aggregate` rejects `undeclared`). |
+| `--max-workers` | `-w` | `1` | Integer (e.g., `4`, `10`) | Concurrent conversation workers; outputs are persisted per conversation and sorted deterministically. |
+| `--run-id` | - | Auto-generated unique id | String (e.g., `exp_locomo_01`) | Experiment id under `outputs/{run_id}/`. Occupied directories fail (`query` requires existing `ingest` `--run-id`). |
+| `--timeout-seconds` | - | `1800` | Positive float | HTTP read timeout for `/ingest` and `/retrieve`. |
 | `--print-config` | - | `False` | Flag | Print effective API-key-redacted config snapshot as JSON and exit. |
 | `--project-root` | - | `.` | Path string | Root directory path of the project. |
 
-### 2. Metrics, Answer, Eval & Aggregate Options
+### 2. Metrics, Offline Reuse & Aggregate Options
 
-| Option | Short | Scope | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `--metrics` | - | `run`, `eval` | Profile `default_metrics` | Comma-separated metrics (`f1`, `exact_match`, `llm_judge`). |
-| `--mock-llm` | - | `run`, `query`, `answer` | `False` | Deterministic fake Answer client (`is_mock=true`; excluded from formal aggregation). |
-| `--run-dir` | - | `answer`, `eval` | **Required** | Target run directory under `outputs/` (or explicit path). |
-| `--runs` | - | `aggregate` | **Required** | Explicit list of 5 completed single-benchmark run directories. |
-| `--diagnostic` | - | `aggregate` | `False` | Allow non-formal diagnostic output (`provisional=true`) when runs are incomplete/mock/smoke/incompatible. |
-| `--output` | - | `aggregate` | `None` | Optional JSON file path to write the fusion report. |
-
----
-
-## Cookbook & Common Scenarios
-
-#### Scenario 1: Curated 5-Benchmark Real-HTTP Smoke Test
-```bash
-uv run membridge run -b all --smoke --server-url http://127.0.0.1:8002 -w 2
-```
-
-#### Scenario 2: Inspect Effective Config Snapshot (API Keys Redacted)
-```bash
-uv run membridge run -b beam --print-config
-```
-
-#### Scenario 3: High-Concurrency Full Single-Benchmark Evaluation
-```bash
-uv run membridge run \
-  -b locomo \
-  --server-url http://127.0.0.1:8002 \
-  --server-method my-memory --server-version v1.0 \
-  -w 10
-```
-
-#### Scenario 4: Offline Re-Answer & Re-Evaluation (Zero Memory Server Cost)
-```bash
-uv run membridge answer --run-dir outputs/locomo_http
-uv run membridge eval --run-dir outputs/locomo_http --metrics f1,llm_judge
-```
-
-#### Scenario 5: Aggregate 5 Explicit Complete Runs into Unified 6-Capability Micro-Average
-```bash
-uv run membridge aggregate \
-  --runs outputs/r_locomo outputs/r_longmemeval outputs/r_beam outputs/r_membench outputs/r_halumem \
-  --output outputs/suite_fusion.json
-```
+| Option | Scope | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--metrics` | `run`, `eval` | Profile `default_metrics` | Comma-separated metrics (`f1`, `exact_match`, `llm_judge`). |
+| `--mock-llm` | `run`, `query`, `answer` | `False` | Deterministic offline `FakeAnswerLLMClient` (`is_mock=true`; excluded from formal `aggregate`). |
+| `--run-dir` | `answer`, `eval` | **Required** | Target run directory under `outputs/` (or explicit path). |
+| `--runs` | `aggregate` | **Required** | Explicit list of run directories to validate and aggregate. |
+| `--diagnostic` | `aggregate` | `False` | Allow non-formal diagnostic report (`provisional=true`) for incomplete/mock/smoke/subset runs. |
+| `--output` | `aggregate` | `None` | Optional JSON file path to write the fusion report. |
+| `-c`, `-q`, `--max-sessions`, `--max-turns` *(hidden debug flags)* | `run`, `ingest`, `query` | `None` | Truncate dataset for diagnostic sanity checks (`dataset_was_truncated=true`; rejected by formal `aggregate`). |

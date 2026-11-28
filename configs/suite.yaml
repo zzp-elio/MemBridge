@@ -22,24 +22,39 @@ benchmarks:
     variant: locomo10
     streaming: false
     primary_metric: llm_judge
+    expected_native_questions: 1540
+    expected_mapped_questions: 1444
+    expected_question_set_sha256: c4902a07fc0978784f70783af080020de26be681ad06a423da046477123a52de
     scope_note: "Retains categories 1-4 (1,540 QA); category 5 adversarial without gold answer excluded; fusion maps categories 1, 2, 4 (1,444 QA) and excludes category 3 open-domain (96 QA)."
   longmemeval:
     variant: s_cleaned
     streaming: false
     primary_metric: llm_judge
+    expected_native_questions: 500
+    expected_mapped_questions: 500
+    expected_question_set_sha256: 141b2a629f905a3548e63d80ef7024a079e50c591107c027623b7bf2a9ccdf40
     scope_note: "Retains all 500 QA in longmemeval_s_cleaned (including 30 _abs abstention questions); all map to the 6 capabilities."
   beam:
     variant: "100k"
     streaming: false
     primary_metric: llm_judge
-    scope_note: "Retains all 10 native probing abilities in 100K (400 QA; rubric 3-tier scoring 0/0.5/1.0); fusion maps 7 abilities (280 QA) and excludes contradiction_resolution, instruction_following, summarization."
+    expected_native_questions: 400
+    expected_mapped_questions: 280
+    expected_question_set_sha256: 5abae85d58d52117b6bd12de1fc0475f4b4258b3d6b72413dd2cc8b84a126789
+    scope_note: "Retains all 10 native probing abilities in 100K (400 QA; per-rubric LLM judging 0/0.5/1.0 mean plus separate event_ordering alignment metrics); fusion maps 7 abilities (280 QA) and excludes contradiction_resolution, instruction_following, summarization."
   membench:
     variant: 0_10k
     streaming: false
     primary_metric: exact_match
+    expected_native_questions: 3400
+    expected_mapped_questions: 1600
+    expected_question_set_sha256: a6412fb859321de1e15cb612d2082ac9964ce346ee26770f557597083294d500
     scope_note: "Retains all 11 native question_types in 0_10k (3,400 MCQ, ExactMatch 0/1); fusion maps 7 factual/update/simple types (1,600 QA) and excludes highlevel, highlevel_rec, noisy, post_processing."
   halumem:
     variant: medium
     streaming: true
     primary_metric: llm_judge
-    scope_note: "QA-only interleaved streaming protocol on HaluMem-Medium (3,467 QA); upstream extraction/updating/conflict sub-tasks are not claimed; fusion maps 4 factual/update/abstention types and excludes Memory Conflict and Generalization & Application."
+    expected_native_questions: 3467
+    expected_mapped_questions: 1952
+    expected_question_set_sha256: f0306922491fc18048247f5c69c9dcfdbb17d41e78eb65f8cca69c4768477305
+    scope_note: "QA-only interleaved streaming protocol on HaluMem-Medium (3,467 QA); upstream extraction/updating/conflict sub-tasks are not claimed; fusion maps 4 factual/update/abstention types (1,952 QA) and excludes Memory Conflict and Generalization & Application."

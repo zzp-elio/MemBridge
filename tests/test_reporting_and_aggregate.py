@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from memory_benchmark.__main__ import main as cli_main
 from memory_benchmark.core import (
@@ -29,6 +30,7 @@ from memory_benchmark.reporting import aggregate_suite_runs, build_native_report
 from memory_benchmark.runners.evaluation import run_artifact_evaluation
 from memory_benchmark.runners.prediction import (
     PredictionRunPolicy,
+    compute_question_set_sha256_from_public_records,
     run_offline_answer,
     run_predictions,
 )
@@ -43,6 +45,8 @@ from memory_benchmark.storage import (
 
 pytestmark = pytest.mark.integration
 
+_VALID_SIX_CAPS = {cap.value for cap in UnifiedCapability}
+
 
 def _write_synthetic_formal_run(
     root: Path,
@@ -50,6 +54,7 @@ def _write_synthetic_formal_run(
     rows: list[tuple[str, str | None, str | None, float, str | None]],
     *,
     variant_override: str | None = None,
+    streaming_override: bool | None = None,
     declared_method: str = "test-mem",
     declared_version: str = "v1.0",
     provider_method: str = "http",
@@ -63,7 +68,12 @@ def _write_synthetic_formal_run(
     judge_temperature: float | None = None,
     answer_prompt_sha256: str | None = None,
     judge_prompt_sha256: str | None = None,
+    per_rubric_override: bool | None = None,
+    compute_event_ordering_override: bool | None = None,
     stale_eval_sha: bool = False,
+    tamper_disk_predictions: bool = False,
+    drop_prompts: bool = False,
+    tamper_public_question_sha: bool = False,
     missing_predictions_count: int = 0,
 ) -> Path:
     """构造合规合成单基准产物（零外部 API），用于验证融合均分、协议兼容与拒绝不合规输入。"""
@@ -77,6 +87,7 @@ def _write_synthetic_formal_run(
     paths = ExperimentPaths.create(run_dir)
 
     variant = variant_override or spec.variant
+    streaming_val = spec.streaming if streaming_override is None else streaming_override
     metric = spec.primary_metric
     snap = prof.protocol_snapshot()
     snap["answer_llm"]["model"] = answer_model
@@ -151,6 +162,14 @@ def _write_synthetic_formal_run(
                     judge_error_seen += 1
                     details["needs_human_review"] = True
                     details["exclude_from_scorable_mean"] = True
+            if bench_name == "beam" and category == "event_ordering":
+                details["event_ordering_metrics"] = {
+                    "precision": 1.0,
+                    "recall": 0.5,
+                    "f1": 2.0 / 3.0,
+                    "tau_norm": 1.0,
+                    "final_score": 2.0 / 3.0,
+                }
             is_correct = None if tag in {"UNDECIDABLE", "JUDGE_ERROR"} else (score >= 1.0)
 
         score_rows.append(
@@ -169,11 +188,21 @@ def _write_synthetic_formal_run(
     atomic_write_jsonl(paths.public_questions_path, public_rows)
     atomic_write_jsonl(paths.evaluator_private_labels_path, private_rows)
     atomic_write_jsonl(paths.method_predictions_path, pred_rows)
-    atomic_write_jsonl(paths.answer_prompts_path, prompt_rows)
+    if not drop_prompts:
+        atomic_write_jsonl(paths.answer_prompts_path, prompt_rows)
     atomic_write_jsonl(paths.metric_scores_path(metric), score_rows)
 
+    qsha = (
+        "tampered-public-qsha"
+        if tamper_public_question_sha
+        else compute_question_set_sha256_from_public_records(public_rows)
+    )
     pred_sha = file_sha256(paths.method_predictions_path)
     eval_pred_sha = "stale-mismatch-sha" if stale_eval_sha else pred_sha
+
+    if tamper_disk_predictions:
+        tampered = [dict(r, answer="tampered-after-eval") for r in pred_rows]
+        atomic_write_jsonl(paths.method_predictions_path, tampered)
 
     eval_proto: dict[str, object] = {
         "metric_name": metric,
@@ -182,7 +211,12 @@ def _write_synthetic_formal_run(
         "is_mock_judge": False,
     }
     if metric == "llm_judge":
-        eval_proto["evaluator_mode"] = "rubric" if bench_name == "beam" else "binary"
+        is_beam = bench_name == "beam"
+        eval_proto["evaluator_mode"] = "rubric" if is_beam else "binary"
+        eval_proto["per_rubric"] = is_beam if per_rubric_override is None else per_rubric_override
+        eval_proto["compute_event_ordering"] = (
+            is_beam if compute_event_ordering_override is None else compute_event_ordering_override
+        )
         eval_proto["judge_llm"] = dict(snap["judge_llm"])
         eval_proto["judge_prompt_sha256"] = snap["judge_prompt_sha256"]
 
@@ -221,7 +255,7 @@ def _write_synthetic_formal_run(
             "status": status,
             "benchmark_name": bench_name,
             "benchmark_variant": variant,
-            "streaming": spec.streaming,
+            "streaming": streaming_val,
             "method_name": provider_method,
             "model_name": answer_model,
             "is_smoke": is_smoke,
@@ -232,7 +266,7 @@ def _write_synthetic_formal_run(
             "failed_conversations": failed_conversations,
             "expected_questions": len(rows),
             "completed_questions": len(pred_rows),
-            "question_set_sha256": f"qsha-{bench_name}",
+            "question_set_sha256": qsha,
             "prediction_file_sha256": pred_sha,
             "memory_server": {
                 "provider_method": provider_method,
@@ -245,11 +279,64 @@ def _write_synthetic_formal_run(
                 "benchmark_profile": snap,
             },
             "stages": {
+                "answer": {
+                    "answer_llm": dict(snap["answer_llm"]),
+                    "answer_prompt_sha256": snap["answer_prompt_sha256"],
+                },
                 "eval": {metric: {"prediction_file_sha256": eval_pred_sha, "evaluation_protocol": eval_proto}},
             },
         },
     )
     return run_dir
+
+
+def _write_test_suite_yaml(
+    suite_file: Path,
+    baseline_specs: dict[str, list[tuple[str, str | None, str | None, float, str | None]]],
+) -> Path:
+    """为合成测试构造匹配的临时 suite.yaml（不放宽正式默认 configs/suite.yaml）。"""
+    base_suite = load_suite_config(".")
+    payload: dict[str, object] = {
+        "suite_name": "test_synthetic_suite",
+        "protocol_version": base_suite.protocol_version,
+        "score_scale": base_suite.score_scale,
+        "aggregation": base_suite.aggregation,
+        "capabilities": list(base_suite.capabilities),
+        "benchmarks": {},
+    }
+    bench_map: dict[str, object] = {}
+    for bench_name, spec in base_suite.benchmarks.items():
+        rows = baseline_specs[bench_name]
+        public_rows = [
+            {
+                "question_id": qid,
+                "conversation_id": f"conv-{bench_name}-{idx}",
+                "question_text": f"Question {qid}?",
+                "question_time": None,
+                "category": category,
+                "capability": cap,
+                "options": {},
+                "after_session_id": None,
+                "metadata": {},
+            }
+            for idx, (qid, category, cap, _, _) in enumerate(rows)
+        ]
+        bench_map[bench_name] = {
+            "variant": spec.variant,
+            "streaming": spec.streaming,
+            "primary_metric": spec.primary_metric,
+            "expected_native_questions": len(rows),
+            "expected_mapped_questions": sum(
+                1 for _, _, cap, _, _ in rows if cap is not None and cap in _VALID_SIX_CAPS
+            ),
+            "expected_question_set_sha256": compute_question_set_sha256_from_public_records(
+                public_rows
+            ),
+        }
+    payload["benchmarks"] = bench_map
+    suite_file.parent.mkdir(parents=True, exist_ok=True)
+    suite_file.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return suite_file
 
 
 def test_early_per_conversation_persistence_survives_mid_run_failure(tmp_path: Path) -> None:
@@ -369,26 +456,51 @@ def test_offline_answer_and_eval_update_stage_snapshots_and_flag_stale_scores(tm
     assert paths.native_report_path("llm_judge").is_file()
 
 
-def test_ingest_only_blocks_offline_answer_and_query_checks_ingest_consistency(tmp_path: Path) -> None:
+def test_ingest_only_blocks_offline_answer_and_query_checks_ingest_consistency(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     ds = Dataset(
-        dataset_name="locomo",
+        dataset_name="membench",
         conversations=[
             Conversation(
                 conversation_id="c1",
-                sessions=[Session(session_id="s1", turns=[Turn("t1", "Alice", "hi")])],
-                questions=[Question(question_id="q1", conversation_id="c1", text="hi?")],
-                gold_answers={"q1": GoldAnswerInfo("q1", "hi")},
+                sessions=[Session(session_id="s1", session_time="2025-01-01", turns=[Turn("t1", "Alice", "hi", turn_time="2025-01-01T10:00:00")])],
+                questions=[Question(question_id="q1", conversation_id="c1", text="hi?", options={"A": "yes", "B": "no"})],
+                gold_answers={"q1": GoldAnswerInfo("q1", "A")},
             )
         ],
     )
-    changed_ds = Dataset(
-        dataset_name="locomo",
+    changed_q_ds = Dataset(
+        dataset_name="membench",
         conversations=[
             Conversation(
                 conversation_id="c1",
-                sessions=[Session(session_id="s1", turns=[Turn("t1", "Alice", "hi")])],
-                questions=[Question(question_id="q1", conversation_id="c1", text="changed question?")],
-                gold_answers={"q1": GoldAnswerInfo("q1", "hi")},
+                sessions=[Session(session_id="s1", session_time="2025-01-01", turns=[Turn("t1", "Alice", "hi", turn_time="2025-01-01T10:00:00")])],
+                questions=[Question(question_id="q1", conversation_id="c1", text="changed question?", options={"A": "yes", "B": "no"})],
+                gold_answers={"q1": GoldAnswerInfo("q1", "A")},
+            )
+        ],
+    )
+    changed_opt_ds = Dataset(
+        dataset_name="membench",
+        conversations=[
+            Conversation(
+                conversation_id="c1",
+                sessions=[Session(session_id="s1", session_time="2025-01-01", turns=[Turn("t1", "Alice", "hi", turn_time="2025-01-01T10:00:00")])],
+                questions=[Question(question_id="q1", conversation_id="c1", text="hi?", options={"A": "maybe", "B": "no"})],
+                gold_answers={"q1": GoldAnswerInfo("q1", "A")},
+            )
+        ],
+    )
+    changed_turn_ds = Dataset(
+        dataset_name="membench",
+        conversations=[
+            Conversation(
+                conversation_id="c1",
+                sessions=[Session(session_id="s1", session_time="2025-01-01", turns=[Turn("t1", "Alice", "edited history", turn_time="2025-01-01T10:00:00")])],
+                questions=[Question(question_id="q1", conversation_id="c1", text="hi?", options={"A": "yes", "B": "no"})],
+                gold_answers={"q1": GoldAnswerInfo("q1", "A")},
             )
         ],
     )
@@ -402,81 +514,113 @@ def test_ingest_only_blocks_offline_answer_and_query_checks_ingest_consistency(t
         def retrieve(self, request):
             return Result.ok(RetrievePayload(formatted_memory="hi"), latency_ms=1.0)
 
-    ingest_ctx = RunContext.create("only-ingest", "locomo", "http", "none", tmp_path / "outputs")
-    run_predictions(ds, _OkProvider(), ingest_ctx, policy=PredictionRunPolicy(skip_retrieval=True))
+    ingest_ctx = RunContext.create("only-ingest", "membench", "http", "none", tmp_path / "outputs")
+    run_predictions(
+        ds,
+        _OkProvider(),
+        ingest_ctx,
+        policy=PredictionRunPolicy(skip_retrieval=True),
+        manifest_extra={"server_url": "http://127.0.0.1:8001"},
+        memory_server_meta={"declared_method": "my-mem", "declared_version": "v1.0"},
+    )
 
     with pytest.raises(ConfigurationError, match="answer_prompts"):
-        run_offline_answer(ingest_ctx.run_dir, FrameworkAnswerReader(client=FakeAnswerLLMClient("ok")))
+        run_offline_answer(ingest_ctx.run_dir, FrameworkAnswerReader(client=FakeAnswerLLMClient("A")))
 
-    with pytest.raises(ConfigurationError, match="question set differs"):
+    for mutated_ds, err_pattern in (
+        (changed_q_ds, "question set differs"),
+        (changed_opt_ds, "question set differs"),
+        (changed_turn_ds, "session/turn contents or timestamps differ"),
+    ):
+        with pytest.raises(ConfigurationError, match=err_pattern):
+            run_predictions(
+                mutated_ds,
+                _OkProvider(),
+                ingest_ctx,
+                policy=PredictionRunPolicy(skip_ingest=True),
+                answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A")),
+            )
+
+    # 显式传入冲突 --server-method 拒绝复用
+    with pytest.raises(ConfigurationError, match="server-method conflict"):
         run_predictions(
-            changed_ds,
+            ds,
             _OkProvider(),
             ingest_ctx,
             policy=PredictionRunPolicy(skip_ingest=True),
-            answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("ok")),
+            answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A")),
+            memory_server_meta={"declared_method": "other-mem"},
         )
 
-    fresh_ctx = RunContext.create("missing-ingest", "locomo", "http", "fake", tmp_path / "outputs")
+    # 省略声明时自动继承 ingest 时的 declared_method / declared_version
+    run_predictions(
+        ds,
+        _OkProvider(),
+        ingest_ctx,
+        policy=PredictionRunPolicy(skip_ingest=True),
+        answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A")),
+        memory_server_meta={"declared_method": None, "declared_version": None},
+    )
+    query_manifest = json.loads((ingest_ctx.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert query_manifest["memory_server"]["declared_method"] == "my-mem"
+    assert query_manifest["memory_server"]["declared_version"] == "v1.0"
+
+    # CLI query 在 --server-url 变更时向 stderr 打印警示而不阻断
+    assert cli_main(["ingest", "--smoke", "-b", "locomo", "-m", "mock", "-u", "http://127.0.0.1:8111", "--server-method", "cli-mem", "--server-version", "v2", "--run-id", "url_warn_run", "--project-root", str(tmp_path)]) == 0
+    assert cli_main(["query", "--smoke", "-b", "locomo", "-m", "mock", "--mock-llm", "-u", "http://127.0.0.1:8222", "--run-id", "url_warn_run", "--project-root", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert "--server-url" in captured.err and "8111" in captured.err and "8222" in captured.err
+    cli_query_manifest = json.loads((tmp_path / "outputs" / "url_warn_run" / "manifest.json").read_text(encoding="utf-8"))
+    assert cli_query_manifest["memory_server"]["declared_method"] == "cli-mem"
+    assert cli_query_manifest["memory_server"]["declared_version"] == "v2"
+
+    fresh_ctx = RunContext.create("missing-ingest", "membench", "http", "fake", tmp_path / "outputs")
     with pytest.raises(ConfigurationError, match="prior ingest"):
         run_predictions(ds, _OkProvider(), fresh_ctx, policy=PredictionRunPolicy(skip_ingest=True))
 
 
 def test_fusion_micro_average_math_unequal_counts_and_six_capability_filter(tmp_path: Path) -> None:
-    run_dirs = [
-        _write_synthetic_formal_run(
-            tmp_path,
-            "locomo",
-            [
-                ("l1", "4", "fact_recall", 1.0, "CORRECT"),
-                ("l2", "1", "multi_hop", 0.0, "WRONG"),
-                ("l3", "2", "temporal", 1.0, "CORRECT"),
-                ("l4", "3", None, 0.0, "WRONG"),
-            ],
-        ),
-        _write_synthetic_formal_run(
-            tmp_path,
-            "longmemeval",
-            [
-                ("e1", "single-session-user", "fact_recall", 1.0, "CORRECT"),
-                ("e2", "multi-session", "multi_hop", 1.0, "CORRECT"),
-                ("e3", "temporal-reasoning", "temporal", 1.0, "CORRECT"),
-                ("e4", "knowledge-update", "memory_update", 1.0, "CORRECT"),
-                ("e5", "single-session-preference", "preference", 0.0, "WRONG"),
-                ("e6", "single-session-user", "abstention", 0.0, "WRONG"),
-            ],
-        ),
-        _write_synthetic_formal_run(
-            tmp_path,
-            "beam",
-            [
-                ("b1", "event_ordering", "temporal", 0.5, "PARTIAL"),
-                ("b2", "preference_following", "preference", 1.0, "CORRECT"),
-                ("b3", "summarization", None, 0.0, "WRONG"),
-            ],
-        ),
-        _write_synthetic_formal_run(
-            tmp_path,
-            "membench",
-            [
-                ("m1", "simple", "fact_recall", 1.0, None),
-                ("m2", "aggregative", "multi_hop", 1.0, None),
-                ("m3", "knowledge_update", "memory_update", 0.0, None),
-                ("m4", "comparative", "fact_recall", 0.0, None),
-                ("m5", "highlevel", None, 1.0, None),
-            ],
-        ),
-        _write_synthetic_formal_run(
-            tmp_path,
-            "halumem",
-            [
-                ("h1", "Memory Boundary", "abstention", 0.0, "WRONG"),
-                ("h2", "Memory Conflict", None, 1.0, "CORRECT"),
-            ],
-        ),
-    ]
+    specs: dict[str, list[tuple[str, str | None, str | None, float, str | None]]] = {
+        "locomo": [
+            ("l1", "4", "fact_recall", 1.0, "CORRECT"),
+            ("l2", "1", "multi_hop", 0.0, "WRONG"),
+            ("l3", "2", "temporal", 1.0, "CORRECT"),
+            ("l4", "3", None, 0.0, "WRONG"),
+        ],
+        "longmemeval": [
+            ("e1", "single-session-user", "fact_recall", 1.0, "CORRECT"),
+            ("e2", "multi-session", "multi_hop", 1.0, "CORRECT"),
+            ("e3", "temporal-reasoning", "temporal", 1.0, "CORRECT"),
+            ("e4", "knowledge-update", "memory_update", 1.0, "CORRECT"),
+            ("e5", "single-session-preference", "preference", 0.0, "WRONG"),
+            ("e6", "single-session-user", "abstention", 0.0, "WRONG"),
+        ],
+        "beam": [
+            ("b1", "event_ordering", "temporal", 0.5, "PARTIAL"),
+            ("b2", "preference_following", "preference", 1.0, "CORRECT"),
+            ("b3", "summarization", None, 0.0, "WRONG"),
+        ],
+        "membench": [
+            ("m1", "simple", "fact_recall", 1.0, None),
+            ("m2", "aggregative", "multi_hop", 1.0, None),
+            ("m3", "knowledge_update", "memory_update", 0.0, None),
+            ("m4", "comparative", "fact_recall", 0.0, None),
+            ("m5", "highlevel", None, 1.0, None),
+        ],
+        "halumem": [
+            ("h1", "Memory Boundary", "abstention", 0.0, "WRONG"),
+            ("h2", "Memory Conflict", None, 1.0, "CORRECT"),
+        ],
+    }
+    run_dirs = [_write_synthetic_formal_run(tmp_path, bench, rows) for bench, rows in specs.items()]
 
-    report = aggregate_suite_runs(run_dirs, project_root=".")
+    # 默认官方 configs/suite.yaml 强校验必须拒绝仅含 20 题的小合成集
+    with pytest.raises(ConfigurationError, match="suite expected|suite contract"):
+        aggregate_suite_runs(run_dirs, project_root=".")
+
+    # 传入匹配当前测试数据集的 suite_path 后可正式完成 6 类等权微平均聚合并通过 CLI 校验
+    test_suite = _write_test_suite_yaml(tmp_path / "configs" / "suite.yaml", specs)
+    report = aggregate_suite_runs(run_dirs, project_root=".", suite_path=test_suite)
     assert report["formal_eligible"] is True
     assert report["provisional"] is False
     assert report["overall_micro_score"] == pytest.approx(9.5 / 16.0)
@@ -494,7 +638,20 @@ def test_fusion_micro_average_math_unequal_counts_and_six_capability_filter(tmp_
     assert caps["abstention"]["micro_score"] == pytest.approx(0.0 / 2.0)
 
     out_file = tmp_path / "fusion_cli.json"
-    assert cli_main(["aggregate", "--runs", *[str(d) for d in run_dirs], "--output", str(out_file)]) == 0
+    assert (
+        cli_main(
+            [
+                "aggregate",
+                "--project-root",
+                str(tmp_path),
+                "--runs",
+                *[str(d) for d in run_dirs],
+                "--output",
+                str(out_file),
+            ]
+        )
+        == 0
+    )
     assert json.loads(out_file.read_text(encoding="utf-8"))["overall_micro_score"] == pytest.approx(9.5 / 16.0)
 
 
@@ -505,14 +662,21 @@ def test_fusion_micro_average_math_unequal_counts_and_six_capability_filter(tmp_
         ("locomo", {"is_mock": True}, "mock"),
         ("beam", {"truncated": True}, "truncated"),
         ("membench", {"variant_override": "10_20k"}, "variant"),
+        ("longmemeval", {"streaming_override": True}, "streaming"),
         ("halumem", {"status": "completed_with_failures", "failed_conversations": 1}, "incomplete"),
         ("locomo", {"answer_model": "gpt-4.1"}, "answer_llm"),
         ("beam", {"judge_model": "other-judge"}, "judge_llm"),
         ("locomo", {"judge_temperature": 0.7}, "judge_llm.temperature"),
         ("beam", {"answer_prompt_sha256": "tampered-prompt"}, "answer_prompt_sha256"),
         ("halumem", {"judge_prompt_sha256": "tampered-judge"}, "judge_prompt_sha256"),
+        ("beam", {"per_rubric_override": False}, "per_rubric"),
+        ("beam", {"compute_event_ordering_override": False}, "compute_event_ordering"),
         ("membench", {"declared_version": "v2.0"}, "declared_version"),
+        ("locomo", {"declared_method": "undeclared", "declared_version": "undeclared"}, "undeclared"),
         ("locomo", {"stale_eval_sha": True}, "stale"),
+        ("locomo", {"tamper_disk_predictions": True}, "stale"),
+        ("locomo", {"drop_prompts": True}, "answer_prompts"),
+        ("locomo", {"tamper_public_question_sha": True}, "public_questions.jsonl SHA-256"),
     ],
 )
 def test_formal_aggregate_rejects_incompatible_inputs(
@@ -528,12 +692,13 @@ def test_formal_aggregate_rejects_incompatible_inputs(
         "membench": [("m1", "simple", "fact_recall", 1.0, None)],
         "halumem": [("h1", "Memory Boundary", "abstention", 1.0, "CORRECT")],
     }
+    test_suite = _write_test_suite_yaml(tmp_path / "suite.yaml", specs)
     run_dirs = [
         _write_synthetic_formal_run(tmp_path, bench, rows, **(kwargs if bench == mutate_bench else {}))
         for bench, rows in specs.items()
     ]
     with pytest.raises(ConfigurationError, match=expected_match):
-        aggregate_suite_runs(run_dirs, project_root=".", allow_diagnostic=False)
+        aggregate_suite_runs(run_dirs, project_root=".", allow_diagnostic=False, suite_path=test_suite)
 
 
 def test_duplicate_missing_undecidable_and_diagnostic_aggregation(tmp_path: Path) -> None:
@@ -565,7 +730,7 @@ def test_duplicate_missing_undecidable_and_diagnostic_aggregation(tmp_path: Path
         aggregate_suite_runs([dup_dir], project_root=".", allow_diagnostic=True)
 
 
-def test_longmemeval_native_report_includes_task_averaged_and_usage(tmp_path: Path) -> None:
+def test_native_reports_exclude_six_capabilities_and_surface_official_metrics(tmp_path: Path) -> None:
     lme_dir = _write_synthetic_formal_run(
         tmp_path,
         "longmemeval",
@@ -573,10 +738,30 @@ def test_longmemeval_native_report_includes_task_averaged_and_usage(tmp_path: Pa
             ("q1", "single-session-user", "fact_recall", 1.0, "CORRECT"),
             ("q2", "single-session-user", "fact_recall", 1.0, "CORRECT"),
             ("q3", "temporal-reasoning", "temporal", 0.0, "WRONG"),
-            ("q4", "single-session-user", "abstention", 0.0, "WRONG"),
+            ("q4_abs", "single-session-user", "abstention", 0.0, "WRONG"),
         ],
     )
     native = build_native_report(lme_dir, metric_name="llm_judge")
+    assert "six_capability_breakdown" not in native
+    assert "mapped_six_capability_count" not in native["question_counts"]
+    assert "unmapped_count" not in native["question_counts"]
     assert native["scores"]["overall_score"] == pytest.approx(0.5)
     assert native["scores"]["task_averaged_score"] == pytest.approx((2.0 / 3.0 + 0.0) / 2.0)
+    assert native["scores"]["abstention_accuracy"] == pytest.approx(0.0)
     assert native["efficiency_metrics"]["answer_llm_usage"]["total_tokens"] == 440
+
+    beam_dir = _write_synthetic_formal_run(
+        tmp_path,
+        "beam",
+        [
+            ("b1", "event_ordering", "temporal", 0.5, "PARTIAL"),
+            ("b2", "information_extraction", "fact_recall", 1.0, "CORRECT"),
+        ],
+    )
+    beam_native = build_native_report(beam_dir, metric_name="llm_judge")
+    assert "six_capability_breakdown" not in beam_native
+    assert beam_native["scores"]["overall_score"] == pytest.approx(0.75)
+    eo = beam_native["scores"]["event_ordering_metrics"]
+    assert eo["evaluated_questions"] == 1
+    assert eo["mean_tau_norm"] == pytest.approx(1.0)
+    assert eo["mean_f1"] == pytest.approx(2.0 / 3.0)

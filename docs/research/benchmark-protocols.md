@@ -67,7 +67,9 @@
 - **时间与文本清理**：`time_anchor` 写入 `turn_time`（会话首个有效 `time_anchor` 作 `session_time`）；裁剪 `content` 末尾的 `->-> a,b` 标记。
 - **官方协议 vs MemBridge 协议差异**：
   1. **Answer Prompt**：`configs/benchmarks/beam.yaml` 对齐 `BEAM/src/prompts.py::answer_generation_for_rag`（仅依据给定 context 作答、直接输出答案无多余解释）。
-  2. **Rubric 评分差异**：上游 `compute_metrics.py` 对每道题的 `rubric: list[str]` **逐条**调用 `unified_llm_judge_base_prompt` 打分 `{1.0, 0.5, 0.0}` 后求条均分；并对 `event_ordering` 额外计算了基于 LLM 事实对齐的 `kendall_tau * f1`（未接入主分或与 rubric 并列报告）。MemBridge 将每题收敛为**单次** `LLMJudgeEvaluator(mode="rubric")` 调用（`CORRECT=1.0` / `PARTIAL=0.5` / `WRONG=0.0` / `UNDECIDABLE=0.0`），并在 `judge_user` 显式注入 `[Rubric]:\n{rubric}` 与 `[Gold Answer]: {gold_answer}`，避免每题多次 Judge 调用的高昂成本。该简化已明确记录，不可宣称与上游逐条均值完全数值等价。
+  2. **逐条 Rubric LLM 裁决（已恢复）**：对齐 `compute_metrics.py`，对每道题 `rubric: list[str]` 的**每条标准**独立调用 `unified_llm_judge_base_prompt`（注入 `{rubric_item}` 与 `{predicted_answer}`）输出 `{score: 1.0 | 0.5 | 0.0, reason}`（兼容 JSON `verdict` 与原生数值 `score`），并按 `sum(scores) / len(rubric)` 计算单题均值 `llm_judge_score` 存入 `answer_scores.llm_judge.jsonl`（同时保留逐条 `rubric_results`；任一条出现 `JUDGE_ERROR` 或 `UNDECIDABLE` 时整题升级为对应非正常状态，不取局部平均）。在融合报告中，BEAM 依然保持**整题等权（每题 1 票）**进入 6 类题池，不按 rubric 条数放缩权重。
+  3. **`event_ordering` 额外指标（独立记录）**：对齐 `compute_metrics.py::evaluate_event_ordering` / `event_ordering_score(..., align_type="llm")`，先按行切分回答文本并与参考有序事件列表做 LLM 等价对齐（`llm_equivalence` YES/NO，不使用 JSON mode 约束），计算 `precision`、`recall`、`f1`、Kendall $\tau_{\text{norm}} = (\tau_b + 1)/2$ 与 `final_score = tau_norm * f1`，存入逐题 `details["event_ordering_metrics"]` 并在 `summary.llm_judge.json` / `native_report.llm_judge.json` 单独汇总。注：上游 `report_results.py` 表格对 `event_ordering` 列展示 `tau_norm`、其余 9 类展示 `llm_judge_score`；MemBridge 保留 `llm_judge_score` 统一进入 `overall_score`（保障 10 项原生能力同尺度可比且与融合尺度一致），并将 `event_ordering_metrics` 并列展示。
+  4. **微调核实备注**：上游 `compute_metrics.py` 传入 `<rubric_item>` 与 `<llm_response>` 时未替换 `<question>`，且除 `event_ordering` 外对其余 9 类误用了 `int(response['score'])`（可能截断 `0.5`）；MemBridge 对全部 10 类统一支持 `{1.0, 0.5, 0.0}` 浮点数及 `UNDECIDABLE`/`JUDGE_ERROR` 边界保护。
 
 ---
 

@@ -423,12 +423,15 @@ def load_app_config(
 
 @dataclass(frozen=True)
 class SuiteBenchmarkSpec:
-    """固定融合套件中单个 Benchmark 的版本、流式特性与主指标契约。"""
+    """固定融合套件中单个 Benchmark 的版本、流式特性、主指标与完整题池契约。"""
 
     benchmark_name: str
     variant: str
     streaming: bool
     primary_metric: str
+    expected_native_questions: int | None = None
+    expected_mapped_questions: int | None = None
+    expected_question_set_sha256: str | None = None
     scope_note: str = ""
 
 
@@ -474,11 +477,25 @@ def load_suite_config(
         if not isinstance(item, dict):
             raise ConfigurationError(f"Suite benchmark spec '{bench_name}' must be a mapping")
         key = str(bench_name).strip().lower()
+        raw_native = item.get("expected_native_questions")
+        raw_mapped = item.get("expected_mapped_questions")
+        raw_qsha = item.get("expected_question_set_sha256")
         specs[key] = SuiteBenchmarkSpec(
             benchmark_name=key,
             variant=str(item.get("variant") or "default").strip(),
             streaming=bool(item.get("streaming", False)),
             primary_metric=str(item.get("primary_metric") or "llm_judge").strip(),
+            expected_native_questions=(
+                int(raw_native) if raw_native is not None else None
+            ),
+            expected_mapped_questions=(
+                int(raw_mapped) if raw_mapped is not None else None
+            ),
+            expected_question_set_sha256=(
+                str(raw_qsha).strip()
+                if raw_qsha is not None and str(raw_qsha).strip()
+                else None
+            ),
             scope_note=str(item.get("scope_note") or "").strip(),
         )
 

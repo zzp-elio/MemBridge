@@ -28,6 +28,7 @@ from .llm_judge import (
     JudgeDecision,
     LLMJudgeEvaluator,
     RubricJudgeEvaluation,
+    compute_event_ordering_metrics,
     parse_judge_response,
 )
 
@@ -67,6 +68,7 @@ def create_evaluator(
     prompt_props: Any | None = None,
     overrides: dict[str, Any] | None = None,
     completion_fn: Any | None = None,
+    equivalence_fn: Any | None = None,
 ) -> AnswerEvaluator:
     """根据指标名称构造对应的标准 `AnswerEvaluator` 实例（支持显式依赖注入与按 Benchmark 覆盖）。"""
     from memory_benchmark.core import load_app_config
@@ -81,12 +83,15 @@ def create_evaluator(
             prof = load_app_config(project_root).profile(benchmark_name, overrides=overrides)
             llm_props = llm_props or prof.judge_llm
             prompt_props = prompt_props or prof.prompts
-        mode = "rubric" if benchmark_name.strip().lower() == "beam" else "binary"
+        is_beam = benchmark_name.strip().lower() == "beam"
         return LLMJudgeEvaluator(
             llm_props=llm_props,
             prompt_props=prompt_props,
-            mode=mode,
+            mode="rubric" if is_beam else "binary",
+            per_rubric=is_beam,
+            compute_event_ordering=is_beam,
             completion_fn=completion_fn,
+            equivalence_fn=equivalence_fn,
         )
     raise ConfigurationError(
         f"Unknown metric '{metric_name}'. Supported metrics: {', '.join(SUPPORTED_METRICS)}"
@@ -108,6 +113,7 @@ __all__ = [
     "SUPPORTED_METRICS",
     "VALID_VERDICTS",
     "VERDICT_SCORE_MAP",
+    "compute_event_ordering_metrics",
     "create_evaluator",
     "list_evaluators",
     "list_metrics",

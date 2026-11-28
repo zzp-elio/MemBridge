@@ -94,10 +94,11 @@ def _local_smoke_http_env(
     memory_mode: str = "echo",
     answer_text: str = "B",
     judge_payload: str = '{"reason": "evaluated cleanly", "verdict": "CORRECT"}',
+    equiv_payload: str = "NO",
 ) -> Iterator[tuple[str, str, dict[str, int]]]:
     """同时拉起本地 ThreadingHTTP Memory Server 与本地 OpenAI /v1/chat/completions 测试服务。"""
     lock = threading.Lock()
-    counts = {"ingest": 0, "retrieve": 0, "answer_llm": 0, "judge_llm": 0}
+    counts = {"ingest": 0, "retrieve": 0, "answer_llm": 0, "judge_llm": 0, "judge_equiv": 0}
     store: dict[str, list[str]] = {}
     seen_batches: set[tuple[str, str]] = set()
 
@@ -144,13 +145,20 @@ def _local_smoke_http_env(
 
         def do_POST(self) -> None:  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
-            is_judge = isinstance(body.get("response_format"), dict)
+            messages = body.get("messages") or []
+            sys_msg = str(messages[0].get("content", "")) if messages and messages[0].get("role") == "system" else ""
+            is_json_judge = isinstance(body.get("response_format"), dict)
+            is_equiv_judge = (not is_json_judge) and ("snippets describe the same event/fact" in sys_msg.lower())
             with lock:
-                if is_judge:
+                if is_json_judge:
                     counts["judge_llm"] += 1
+                    content = judge_payload
+                elif is_equiv_judge:
+                    counts["judge_equiv"] += 1
+                    content = equiv_payload
                 else:
                     counts["answer_llm"] += 1
-            content = judge_payload if is_judge else answer_text
+                    content = answer_text
             raw = json.dumps(
                 {
                     "id": "chatcmpl-local",
@@ -215,9 +223,23 @@ def test_cli_run_all_smoke_serial_and_concurrent_over_real_http(
 
     assert rc == 0
     assert counts["answer_llm"] == 12
-    assert counts["judge_llm"] == 11
+    # LoCoMo(2) + LongMemEval(5) + BEAM(4 rubric items) + HaluMem(2) = 13 JSON Judge 调用
+    assert counts["judge_llm"] == 13
+    # BEAM event_ordering 1 行非空答句 * 2 参考事件 = 2 次等价判断调用
+    assert counts["judge_equiv"] == 2
     assert counts["ingest"] == 14
     assert counts["retrieve"] == 12
+
+    beam_native_path = (
+        tmp_path
+        / "outputs"
+        / f"smoke_suite_w{workers}__beam"
+        / "summaries"
+        / "native_report.llm_judge.json"
+    )
+    beam_native = json.loads(beam_native_path.read_text(encoding="utf-8"))
+    assert "six_capability_breakdown" not in beam_native
+    assert "event_ordering_metrics" in beam_native["scores"]
 
     agg_path = tmp_path / "outputs" / f"smoke_suite_w{workers}_aggregate.json"
     assert agg_path.is_file()

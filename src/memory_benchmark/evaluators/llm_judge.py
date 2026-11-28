@@ -15,11 +15,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from openai import OpenAI
 from pydantic import BaseModel, Field, field_validator
@@ -166,6 +167,17 @@ def parse_judge_response(
                 raw_v = str(payload.get("verdict") or payload.get("label") or "").strip().upper()
                 raw_r = str(payload.get("reason") or payload.get("explanation") or "").strip()
 
+                if not raw_v and "score" in payload:
+                    raw_score_val = payload.get("score")
+                    if isinstance(raw_score_val, (int, float)) and not isinstance(raw_score_val, bool):
+                        s_val = float(raw_score_val)
+                        if s_val >= 0.999:
+                            raw_v = "CORRECT"
+                        elif s_val >= 0.499:
+                            raw_v = "PARTIAL"
+                        elif s_val >= 0.0:
+                            raw_v = "WRONG"
+
                 if raw_v in {"CORRECT", "PARTIAL", "WRONG", "UNDECIDABLE"}:
                     if mode == "binary" and raw_v == "PARTIAL":
                         raw_v = "WRONG"
@@ -194,14 +206,124 @@ def parse_judge_response(
     raise JudgeOutputError(f"Unable to parse Judge LLM response into {schema_cls.__name__}: {cleaned!r}")
 
 
+_EVENT_EQUIV_SYSTEM_PROMPT = (
+    "You are a binary classifier.\n"
+    "If the TWO snippets describe the SAME event/fact, reply **YES**\n"
+    "Otherwise reply **NO**. No extra words.\n"
+    "DO NOT provide any explanation."
+)
+
+
+def _kendall_tau_b(x: list[int], y: list[int]) -> float | None:
+    """精确复现 `scipy.stats.kendalltau(..., variant='b')`（无额外三方重依赖）。"""
+    n = len(x)
+    if n < 2 or len(y) != n:
+        return None
+    concordant = discordant = ties_x = ties_y = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = x[i] - x[j]
+            dy = y[i] - y[j]
+            if dx == 0 and dy == 0:
+                ties_x += 1
+                ties_y += 1
+            elif dx == 0:
+                ties_x += 1
+            elif dy == 0:
+                ties_y += 1
+            elif dx * dy > 0:
+                concordant += 1
+            else:
+                discordant += 1
+    total_pairs = n * (n - 1) // 2
+    denom_x = total_pairs - ties_x
+    denom_y = total_pairs - ties_y
+    if denom_x <= 0 or denom_y <= 0:
+        return None
+    return (concordant - discordant) / math.sqrt(denom_x * denom_y)
+
+
+def compute_event_ordering_metrics(
+    reference_list: list[str],
+    system_answer: str,
+    *,
+    align_equivalence_fn: Callable[[str, str], bool],
+) -> dict[str, Any]:
+    """按 BEAM `compute_metrics.py::event_ordering_score` 计算对齐 Precision/Recall/F1、Kendall tau_norm 与 final_score。"""
+    system_lines = [line.strip() for line in str(system_answer).splitlines() if line.strip()]
+    if not reference_list or not system_lines:
+        return {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "tau_norm": 0.0,
+            "final_score": 0.0,
+            "reference_count": len(reference_list),
+            "system_count": len(system_lines),
+            "matched_count": 0,
+            "canonical_system": [],
+        }
+
+    used: set[int] = set()
+    system_canon: list[str] = []
+    for sys_item in system_lines:
+        matched_idx: int | None = None
+        for idx, ref_item in enumerate(reference_list):
+            if idx in used:
+                continue
+            if align_equivalence_fn(ref_item, sys_item):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            system_canon.append(reference_list[matched_idx])
+            used.add(matched_idx)
+        else:
+            system_canon.append(sys_item)
+
+    ref_set = set(reference_list)
+    sys_set = set(system_canon)
+    tp = len(ref_set & sys_set)
+    fp = len([item for item in system_canon if item not in ref_set])
+    fn = len([item for item in reference_list if item not in sys_set])
+
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+
+    union = list(dict.fromkeys(list(reference_list) + system_canon))
+    tie_rank = len(union) + 1
+
+    def _to_rank(seq: list[str]) -> list[int]:
+        pos = {item: idx + 1 for idx, item in enumerate(seq)}
+        return [pos.get(u, tie_rank) for u in union]
+
+    tau_b = _kendall_tau_b(_to_rank(reference_list), _to_rank(system_canon))
+    tau_norm = (tau_b + 1.0) / 2.0 if tau_b is not None else 0.0
+    final_score = tau_norm * f1
+    return {
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "tau_norm": tau_norm,
+        "final_score": final_score,
+        "reference_count": len(reference_list),
+        "system_count": len(system_lines),
+        "matched_count": len(used),
+        "canonical_system": system_canon,
+    }
+
+
 @dataclass
 class LLMJudgeEvaluator:
-    """遵循构造器依赖注入 (DI) 的通用 LLM 裁判评估器。"""
+    """遵循构造器依赖注入 (DI) 的通用 LLM 裁判评估器（支持 BEAM 逐 rubric 与 event_ordering）。"""
 
     llm_props: LLMProperties = field(default_factory=LLMProperties)
     prompt_props: PromptProperties = field(default_factory=PromptProperties)
     mode: Literal["binary", "rubric"] = "binary"
+    per_rubric: bool = False
+    compute_event_ordering: bool = False
     completion_fn: Any | None = None
+    equivalence_fn: Any | None = None
     metric_name: str = "llm_judge"
     _client: Any = field(default=None, init=False, repr=False)
     _client_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
@@ -218,7 +340,15 @@ class LLMJudgeEvaluator:
                     )
         return self._client
 
-    def _call_judge_llm(self, system_prompt: str, user_prompt: str) -> str:
+    def _call_judge_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+    ) -> str:
+        if not json_mode and callable(self.equivalence_fn):
+            return str(self.equivalence_fn(system_prompt=system_prompt, user_prompt=user_prompt))
         if callable(self.completion_fn):
             return str(self.completion_fn(system_prompt=system_prompt, user_prompt=user_prompt))
 
@@ -231,9 +361,10 @@ class LLMJudgeEvaluator:
         kwargs: dict[str, Any] = {
             "model": self.llm_props.model,
             "messages": messages,
-            "response_format": {"type": "json_object"},
             "temperature": self.llm_props.temperature,
         }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
         if self.llm_props.max_tokens and self.llm_props.max_tokens > 0:
             kwargs["max_tokens"] = self.llm_props.max_tokens
 
@@ -249,6 +380,50 @@ class LLMJudgeEvaluator:
                     time.sleep(sleep_s)
                 else:
                     raise
+
+    def _judge_single_item(
+        self,
+        *,
+        question: Question,
+        answer: AnswerResult,
+        gold: GoldAnswerInfo,
+        system_template: str,
+        user_template: str,
+        rubric_item: str | None = None,
+    ) -> JudgeDecision:
+        extra = {**question.metadata, **gold.metadata}
+        if rubric_item is not None:
+            extra["rubric_item"] = rubric_item
+            extra["rubric"] = rubric_item
+        variables = build_prompt_variable_pool(
+            question_text=question.text,
+            question_time=question.question_time or "",
+            gold_answer=gold.answer,
+            predicted_answer=answer.answer,
+            conversation_id=question.conversation_id,
+            category=question.category or "",
+            options=question.options,
+            extra=extra,
+        )
+        system_prompt = format_prompt_template(system_template, variables).strip()
+        user_prompt = format_prompt_template(user_template, variables).strip()
+        try:
+            raw_output = self._call_judge_llm(system_prompt, user_prompt, json_mode=True)
+            return parse_judge_response(raw_output, mode=self.mode)
+        except Exception as exc:
+            return JudgeDecision(
+                verdict="JUDGE_ERROR",
+                score=0.0,
+                reason=f"Judge invocation failed after retries: {exc}",
+                needs_human_review=True,
+                raw_response="",
+                error_message=str(exc),
+            )
+
+    def _check_event_equivalence(self, first_snippet: str, second_snippet: str) -> bool:
+        user_prompt = f"First snippet: {first_snippet}\n\nSecond snippet: {second_snippet}"
+        raw = self._call_judge_llm(_EVENT_EQUIV_SYSTEM_PROMPT, user_prompt, json_mode=False)
+        return "yes" in raw.lower()
 
     def evaluate(
         self,
@@ -266,31 +441,119 @@ class LLMJudgeEvaluator:
         system_template = self.prompt_props.get_judge_system(route_category)
         user_template = self.prompt_props.judge_user
 
-        variables = build_prompt_variable_pool(
-            question_text=question.text,
-            question_time=question.question_time or "",
-            gold_answer=gold.answer,
-            predicted_answer=answer.answer,
-            conversation_id=question.conversation_id,
-            category=question.category or "",
-            options=question.options,
-            extra={**question.metadata, **gold.metadata},
+        raw_rubric = gold.metadata.get("rubric")
+        rubric_items = (
+            [str(item).strip() for item in raw_rubric if str(item).strip()]
+            if isinstance(raw_rubric, list)
+            else []
         )
-        system_prompt = format_prompt_template(system_template, variables).strip()
-        user_prompt = format_prompt_template(user_template, variables).strip()
 
-        try:
-            raw_output = self._call_judge_llm(system_prompt, user_prompt)
-            decision = parse_judge_response(raw_output, mode=self.mode)
-        except Exception as exc:
-            decision = JudgeDecision(
-                verdict="JUDGE_ERROR",
-                score=0.0,
-                reason=f"Judge invocation failed after retries: {exc}",
-                needs_human_review=True,
-                raw_response="",
-                error_message=str(exc),
+        if self.per_rubric and rubric_items:
+            decisions = [
+                self._judge_single_item(
+                    question=question,
+                    answer=answer,
+                    gold=gold,
+                    system_template=system_template,
+                    user_template=user_template,
+                    rubric_item=item,
+                )
+                for item in rubric_items
+            ]
+            rubric_results = [
+                {
+                    "rubric_index": idx,
+                    "rubric_item": item,
+                    "verdict": dec.verdict,
+                    "score": dec.score,
+                    "reason": dec.reason,
+                    "needs_human_review": dec.needs_human_review,
+                    "error_message": dec.error_message,
+                }
+                for idx, (item, dec) in enumerate(zip(rubric_items, decisions))
+            ]
+
+            if any(dec.verdict == "JUDGE_ERROR" for dec in decisions):
+                q_verdict = "JUDGE_ERROR"
+                q_score = 0.0
+                q_is_correct: bool | None = None
+                q_needs_review = True
+                q_reason = "; ".join(
+                    f"[{idx}] {dec.error_message or dec.reason}"
+                    for idx, dec in enumerate(decisions)
+                    if dec.verdict == "JUDGE_ERROR"
+                )
+            elif any(dec.verdict == "UNDECIDABLE" for dec in decisions):
+                q_verdict = "UNDECIDABLE"
+                q_score = 0.0
+                q_is_correct = None
+                q_needs_review = True
+                q_reason = "; ".join(
+                    f"[{idx}] {dec.reason}"
+                    for idx, dec in enumerate(decisions)
+                    if dec.verdict == "UNDECIDABLE"
+                )
+            else:
+                q_score = sum(dec.score for dec in decisions) / len(decisions)
+                if q_score >= 1.0 - 1e-9:
+                    q_verdict = "CORRECT"
+                    q_is_correct = True
+                elif q_score <= 1e-9:
+                    q_verdict = "WRONG"
+                    q_is_correct = False
+                else:
+                    q_verdict = "PARTIAL"
+                    q_is_correct = False
+                q_needs_review = False
+                q_reason = f"Aggregated across {len(decisions)} rubric item(s); mean={q_score:.4f}."
+
+            details: dict[str, Any] = {
+                "question_id": question.question_id,
+                "conversation_id": question.conversation_id,
+                "mode": self.mode,
+                "per_rubric": True,
+                "rubric_count": len(rubric_items),
+                "rubric_results": rubric_results,
+                "verdict": q_verdict,
+                "reason": q_reason,
+                "needs_human_review": q_needs_review,
+                "error_message": q_reason if q_verdict == "JUDGE_ERROR" else None,
+                "exclude_from_scorable_mean": q_verdict in _NON_SCORABLE_VERDICTS,
+                "judge_model": self.llm_props.model,
+                "judge_temperature": self.llm_props.temperature,
+            }
+
+            if (
+                self.compute_event_ordering
+                and (question.category or "").strip().lower() == "event_ordering"
+            ):
+                try:
+                    details["event_ordering_metrics"] = compute_event_ordering_metrics(
+                        rubric_items,
+                        answer.answer,
+                        align_equivalence_fn=self._check_event_equivalence,
+                    )
+                except Exception as exc:
+                    details["event_ordering_metrics"] = {
+                        "status": "error",
+                        "error_message": str(exc),
+                    }
+
+            return MetricResult(
+                metric_name=self.metric_name,
+                score=q_score,
+                is_correct=q_is_correct,
+                details=details,
             )
+
+        decision = self._judge_single_item(
+            question=question,
+            answer=answer,
+            gold=gold,
+            system_template=system_template,
+            user_template=user_template,
+            rubric_item=gold.answer if self.mode == "rubric" else None,
+        )
         return MetricResult(
             metric_name=self.metric_name,
             score=decision.score,
@@ -299,6 +562,7 @@ class LLMJudgeEvaluator:
                 "question_id": question.question_id,
                 "conversation_id": question.conversation_id,
                 "mode": self.mode,
+                "per_rubric": self.per_rubric,
                 "verdict": decision.verdict,
                 "reason": decision.reason,
                 "needs_human_review": decision.needs_human_review,
@@ -317,5 +581,6 @@ __all__ = [
     "RubricJudgeEvaluation",
     "VALID_VERDICTS",
     "VERDICT_SCORE_MAP",
+    "compute_event_ordering_metrics",
     "parse_judge_response",
 ]

@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from memory_benchmark.core import (
     AnswerPromptResult,
@@ -258,27 +258,94 @@ def _execute_single_conversation(
         raise
 
 
+def compute_question_set_sha256_from_public_records(
+    records: Sequence[dict[str, Any]],
+) -> str:
+    """从公开题目记录（`public_questions.jsonl` 格式）计算标准化题目集合指纹。"""
+    items: list[dict[str, Any]] = []
+    for row in records:
+        raw_options = row.get("options") or {}
+        norm_options = (
+            {str(k): str(v) for k, v in sorted(raw_options.items())}
+            if isinstance(raw_options, dict)
+            else {}
+        )
+        raw_text = row["question_text"] if "question_text" in row else row.get("text")
+        items.append(
+            {
+                "conversation_id": str(row.get("conversation_id") or ""),
+                "question_id": str(row.get("question_id") or ""),
+                "category": row.get("category"),
+                "capability": row.get("capability"),
+                "after_session_id": row.get("after_session_id"),
+                "text": str(raw_text or ""),
+                "question_time": row.get("question_time"),
+                "options": norm_options,
+            }
+        )
+    encoded = json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def compute_question_set_sha256(
     conversations: list[Conversation],
     selected_questions: dict[str, list[Question]],
 ) -> str:
-    """计算目标题目集合的身份指纹，用于静态复用核验与融合范围一致性校验。"""
-    items: list[dict[str, Any]] = []
+    """计算目标题目集合的身份指纹（含 options），用于静态复用核验与融合范围一致性校验。"""
+    records: list[dict[str, Any]] = []
     for conv in conversations:
         for q in selected_questions[conv.conversation_id]:
             cap = q.capability.value if hasattr(q.capability, "value") else q.capability
-            items.append(
+            records.append(
                 {
                     "conversation_id": conv.conversation_id,
                     "question_id": q.question_id,
                     "category": q.category,
                     "capability": cap,
                     "after_session_id": q.after_session_id,
-                    "text": q.text,
+                    "question_text": q.text,
                     "question_time": q.question_time,
+                    "options": dict(q.options or {}),
                 }
             )
-    encoded = json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return compute_question_set_sha256_from_public_records(records)
+
+
+def compute_dataset_sha256(
+    conversations: list[Conversation],
+    selected_questions: dict[str, list[Question]],
+) -> str:
+    """计算静态数据集完整内容指纹（覆盖 Session/Turn 内容与时间及 Question/options）。"""
+    payload = {
+        "conversations": [
+            {
+                "conversation_id": conv.conversation_id,
+                "sessions": [
+                    {
+                        "session_id": sess.session_id,
+                        "session_time": sess.session_time,
+                        "start_time": sess.start_time,
+                        "end_time": sess.end_time,
+                        "turns": [
+                            {
+                                "turn_id": turn.turn_id,
+                                "speaker": turn.speaker,
+                                "content": turn.content,
+                                "turn_time": turn.turn_time,
+                            }
+                            for turn in sess.turns
+                        ],
+                    }
+                    for sess in conv.sessions
+                ],
+            }
+            for conv in conversations
+        ],
+        "question_set_sha256": compute_question_set_sha256(
+            conversations, selected_questions
+        ),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -287,12 +354,17 @@ def _verify_prior_ingest_for_query(
     paths: ExperimentPaths,
     dataset_name: str,
     benchmark_variant: str,
+    dataset_sha256: str,
     question_set_sha256: str,
     conversations: list[Conversation],
-) -> dict[str, Any]:
+    provider_method: str,
+    memory_server_meta: dict[str, Any] | None,
+    is_smoke: bool,
+    dataset_was_truncated: bool,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """静态 query 复用已有 ingest 空间前的本地产物一致性校验。
 
-    注意：本检查可保证 ingest 已完成且数据集、variant、题目集合一致；无法独立证明远程服务内部状态。
+    注意：本检查可保证 ingest 已完成且本地会话/问题集合与声明一致；无法独立证明远程服务内部状态。
     """
     if not paths.manifest_path.is_file():
         raise ConfigurationError(
@@ -312,17 +384,69 @@ def _verify_prior_ingest_for_query(
         raise ConfigurationError(
             f"query ingest mismatch: manifest variant is '{prior_manifest.get('benchmark_variant')}', expected '{benchmark_variant}'"
         )
+    if bool(prior_manifest.get("is_smoke")) != bool(is_smoke):
+        raise ConfigurationError(
+            "query ingest mismatch: smoke mode differs from prior ingest run"
+        )
+    if bool(prior_manifest.get("dataset_was_truncated")) != bool(dataset_was_truncated):
+        raise ConfigurationError(
+            "query ingest mismatch: dataset truncation / subset flags differ from prior ingest run"
+        )
     prior_q_sha = prior_manifest.get("question_set_sha256")
-    if prior_q_sha and prior_q_sha != question_set_sha256:
+    if not prior_q_sha or prior_q_sha != question_set_sha256:
         raise ConfigurationError(
             "query ingest mismatch: dataset question set differs from prior ingest run"
         )
+    prior_d_sha = prior_manifest.get("dataset_sha256")
+    if not prior_d_sha or prior_d_sha != dataset_sha256:
+        raise ConfigurationError(
+            "query ingest mismatch: dataset session/turn contents or timestamps differ from prior ingest run"
+        )
 
     ingest_stage = (prior_manifest.get("stages") or {}).get("ingest")
-    if isinstance(ingest_stage, dict) and ingest_stage.get("status") != "completed":
+    if not isinstance(ingest_stage, dict) or ingest_stage.get("status") != "completed":
+        status_val = ingest_stage.get("status") if isinstance(ingest_stage, dict) else None
         raise ConfigurationError(
-            f"query cannot reuse '{paths.run_dir}': prior ingest stage status is '{ingest_stage.get('status')}'"
+            f"query cannot reuse '{paths.run_dir}': prior ingest stage status is '{status_val}'"
         )
+
+    prior_server = prior_manifest.get("memory_server")
+    if not isinstance(prior_server, dict):
+        prior_server = {}
+    actual_provider_method = str(provider_method or "").strip()
+    prior_provider_method = str(
+        prior_server.get("provider_method") or prior_manifest.get("method_name") or ""
+    ).strip()
+    if prior_provider_method and actual_provider_method != prior_provider_method:
+        raise ConfigurationError(
+            f"query provider mismatch: prior ingest used '{prior_provider_method}', got '{actual_provider_method}'"
+        )
+
+    prior_declared_method = str(prior_server.get("declared_method") or "undeclared")
+    prior_declared_version = str(prior_server.get("declared_version") or "undeclared")
+    requested_meta = dict(memory_server_meta or {})
+    req_method = requested_meta.get("declared_method")
+    req_version = requested_meta.get("declared_version")
+
+    if req_method is not None and str(req_method).strip():
+        resolved_method = str(req_method).strip()
+        if resolved_method != prior_declared_method:
+            raise ConfigurationError(
+                f"query --server-method conflict: prior ingest declared '{prior_declared_method}', "
+                f"but query specified '{resolved_method}'"
+            )
+    else:
+        resolved_method = prior_declared_method
+
+    if req_version is not None and str(req_version).strip():
+        resolved_version = str(req_version).strip()
+        if resolved_version != prior_declared_version:
+            raise ConfigurationError(
+                f"query --server-version conflict: prior ingest declared '{prior_declared_version}', "
+                f"but query specified '{resolved_version}'"
+            )
+    else:
+        resolved_version = prior_declared_version
 
     status_map = json.loads(paths.conversation_status_path.read_text(encoding="utf-8"))
     incomplete = [
@@ -334,7 +458,10 @@ def _verify_prior_ingest_for_query(
         raise ConfigurationError(
             f"query cannot reuse '{paths.run_dir}': conversations not completed during ingest: {', '.join(incomplete[:5])}"
         )
-    return prior_manifest
+    return prior_manifest, {
+        "declared_method": resolved_method,
+        "declared_version": resolved_version,
+    }
 
 
 def run_predictions(
@@ -375,16 +502,27 @@ def run_predictions(
 
     paths = ExperimentPaths.create(run_context.run_dir)
     question_set_sha256 = compute_question_set_sha256(selected_conversations, selected_questions)
+    dataset_sha256 = compute_dataset_sha256(selected_conversations, selected_questions)
 
     prior_manifest: dict[str, Any] | None = None
+    effective_server_meta = dict(memory_server_meta or {})
+    effective_provider_method = str(
+        getattr(provider, "method_name", None) or run_context.method_name or ""
+    )
     if active_policy.skip_ingest:
-        prior_manifest = _verify_prior_ingest_for_query(
+        prior_manifest, inherited_server_meta = _verify_prior_ingest_for_query(
             paths=paths,
             dataset_name=dataset.dataset_name,
             benchmark_variant=benchmark_variant,
+            dataset_sha256=dataset_sha256,
             question_set_sha256=question_set_sha256,
             conversations=selected_conversations,
+            provider_method=effective_provider_method,
+            memory_server_meta=effective_server_meta,
+            is_smoke=is_smoke,
+            dataset_was_truncated=active_policy.dataset_was_truncated,
         )
+        effective_server_meta.update(inherited_server_meta)
 
     _write_question_artifacts(
         paths=paths,
@@ -416,6 +554,7 @@ def run_predictions(
         dataset=dataset,
         benchmark_variant=benchmark_variant,
         policy=active_policy,
+        dataset_sha256=dataset_sha256,
         question_set_sha256=question_set_sha256,
         expected_conversations=len(selected_conversations),
         expected_questions=sum(len(qs) for qs in selected_questions.values()),
@@ -426,7 +565,7 @@ def run_predictions(
         manifest_extra=manifest_extra,
         protocol_snapshot=protocol_snapshot,
         shared_baseline=shared_baseline,
-        memory_server_meta=memory_server_meta,
+        memory_server_meta=effective_server_meta,
         provider=provider,
         prior_manifest=prior_manifest,
     )
@@ -564,6 +703,7 @@ def run_predictions(
                 "completed_at": finished_at,
                 "completed_conversations": completed_conversations,
                 "failed_conversations": failed_conversations,
+                "dataset_sha256": dataset_sha256,
                 "question_set_sha256": question_set_sha256,
                 "note": "Local manifest records client-observed ingest completion; remote Memory Server state cannot be verified directly.",
             }
@@ -629,6 +769,7 @@ def _build_manifest(
     dataset: Dataset,
     benchmark_variant: str,
     policy: PredictionRunPolicy,
+    dataset_sha256: str,
     question_set_sha256: str,
     expected_conversations: int,
     expected_questions: int,
@@ -646,17 +787,19 @@ def _build_manifest(
     extra = dict(manifest_extra or {})
     provider_method = getattr(provider, "method_name", None) or run_context.method_name
     declared_server = dict(memory_server_meta or {})
+    raw_method = declared_server.get("declared_method")
+    raw_version = declared_server.get("declared_version")
     server_info = {
         "provider_method": provider_method,
         "declared_method": str(
-            declared_server.get("declared_method")
-            or extra.get("declared_server_method")
-            or "undeclared"
+            raw_method
+            if raw_method is not None and str(raw_method).strip()
+            else (extra.get("declared_server_method") or "undeclared")
         ),
         "declared_version": str(
-            declared_server.get("declared_version")
-            or extra.get("declared_server_version")
-            or "undeclared"
+            raw_version
+            if raw_version is not None and str(raw_version).strip()
+            else (extra.get("declared_server_version") or "undeclared")
         ),
         "note": "Black-box Memory Server identity is caller-declared and cannot be independently verified.",
     }
@@ -677,6 +820,7 @@ def _build_manifest(
         "is_mock": is_mock,
         "expected_conversations": expected_conversations,
         "expected_questions": expected_questions,
+        "dataset_sha256": dataset_sha256,
         "question_set_sha256": question_set_sha256,
         "data_identity": {
             "source_path": dataset.metadata.get("source_path") or dataset.metadata.get("source_dir"),
@@ -1128,7 +1272,9 @@ def run_offline_answer(
 __all__ = [
     "PredictionRunPolicy",
     "PredictionRunSummary",
+    "compute_dataset_sha256",
     "compute_question_set_sha256",
+    "compute_question_set_sha256_from_public_records",
     "count_context_tokens",
     "default_isolation_key",
     "run_offline_answer",
