@@ -56,7 +56,7 @@ uv sync
 
 ### 2. 配置模型
 
-复制 `.env.example` 为 `.env`，填写用于答题与裁判的大模型参数（兼容 OpenAI `/v1/chat/completions` 接口）。密钥仅保存在环境变量/本地 `.env` 中，不应写入 `manifest.json`、摘要报告或日志：
+复制 `.env.example` 为 `.env`，填写用于答题与裁判的大模型参数（兼容 OpenAI `/v1/chat/completions` 接口）。模型密钥通过环境变量或本地 `.env` 提供，实验配置快照会隐藏密钥：
 
 ```bash
 cp .env.example .env
@@ -99,7 +99,7 @@ uv run membridge run \
 
 ## 接入自己的记忆系统
 
-被测记忆服务（Method Server / Docker 容器）只需暴露以下两个标准 HTTP POST 端点，并统一采用 `Result[T]` JSON 信封响应：
+被测记忆服务（Method Server / Docker 容器）只需暴露以下两个标准 HTTP POST 端点，并统一采用 `Result[T]` JSON 响应结构：
 
 ### 1. 记忆写入端点 (`POST /ingest`)
 
@@ -189,7 +189,7 @@ uv run membridge run \
 }
 ```
 
-> **双轨延迟度量说明（Dual Latency Tracking）**：
+> **延迟统计**：
 > - 响应体中的 `latency_ms` 为可选字段，代表 Memory Server 内部计算耗时；
 > - 评测框架在客户端始终通过单调计时器 `time.perf_counter()` 自动测量端到端网络往返耗时（Wall-Clock Latency）；
 > - 若服务端返回了 `latency_ms`，它与客户端往返耗时分开记录。缺字段保持 null，返回 0 就记 0，不会把客户端耗时抄进服务端字段。
@@ -247,7 +247,7 @@ data/membench/Membenchdata/data2test/100k/
 
 ### 单基准完整评测
 
-- **前置条件**：对应真实数据集已在 `data/` 就绪；Memory Server 已启动；必须显式提供非 `undeclared` 的 `--server-method` 与 `--server-version`（后续进入正式 `aggregate` 时强制检查）。
+- **前置条件**：下载对应数据集到 `data/` 并启动记忆服务。如果结果需要参与正式融合评测，请填写 `--server-method` 与 `--server-version`。
 - **并发与重跑**：按服务端能力调整 `-w`；重跑请使用新的 `--run-id`，或使用离线 `answer` / `eval`。
 
 ```bash
@@ -262,7 +262,7 @@ uv run membridge run \
 ### 完整运行五个基准
 
 - **执行规则**：按照 [`configs/suite.yaml`](configs/suite.yaml) 依次完整执行 `locomo`、`longmemeval`、`beam`、`membench`、`halumem`（**每次从头执行**），全部结束后自动聚合输出 `outputs/<run_id>_aggregate.json`。
-- **成本提示**：正式全套件包含 **9,307** 道原生题（其中 **5,776** 道进入 6 类融合池），会产生成千上万次 LLM 调用，请先通过 `--smoke` 确认连通性与格式完全正确。
+- **成本提示**：正式全套件包含 **9,307** 道原生题（其中 **5,776** 道进入 6 类融合池），会产生大量 LLM 调用，建议先用 `--smoke` 检查接口和流程。
 
 ```bash
 uv run membridge run \
@@ -306,7 +306,7 @@ uv run membridge eval \
 
 ### 离线重答与重新评分
 
-复用已落盘的 `formatted_memory` 重新调 Answer 模型，或切换指标/Judge 模型离线重评（对静态实验和已跑完的 `halumem` 均有效，**零次访问 Memory Server**）。`eval` 会核对预测文件 `file_sha256`，若重跑了 `answer` 必须重新 `eval`，否则 `aggregate` 会拒绝陈旧分数：
+复用已落盘的 `formatted_memory` 重新调用 Answer 模型，或切换指标/Judge 模型离线重评（对静态实验和已跑完的 `halumem` 均有效，**零次访问 Memory Server**）。`eval` 会核对预测文件 `file_sha256`，若重跑了 `answer` 必须重新 `eval`，否则 `aggregate` 会拒绝陈旧分数：
 
 ```bash
 # 基于 artifacts/answer_prompts.prediction.jsonl 中保存的记忆上下文离线重答
@@ -355,16 +355,16 @@ uv run membridge run \
 
 独立报告按原生题型与指标统计。融合报告从五个固定基准中筛选映射到以下六类能力的题目，共 5,776 道。每道题权重相同，BEAM 使用整题 rubric 平均分，而非将每条 rubric 视为一道题。
 
-| 类型 | 做对时该回答什么 | 收进来的代表性原题 |
+| 能力 | 评测目标 | 代表性题型 |
 | :--- | :--- | :--- |
 | **事实回忆** | 把已经说过的内容准确说出来 | LoCoMo cat 4；LongMemEval 用户/助手事实；BEAM `information_extraction`；MemBench `simple`；HaluMem `Basic Fact Checking` |
-| **多证据综合** | 把好几处分散说过的内容拼接推理 | LoCoMo cat 1；LongMemEval `multi-session`；BEAM `multi_session_reasoning`；MemBench `aggregative`/`comparative`；HaluMem multi-hop |
+| **多证据综合** | 综合分散在不同会话中的信息并推理 | LoCoMo cat 1；LongMemEval `multi-session`；BEAM `multi_session_reasoning`；MemBench `aggregative`/`comparative`；HaluMem multi-hop |
 | **时间与顺序** | 用精确日期或相对先后顺序作答 | LoCoMo cat 2；LongMemEval `temporal-reasoning`；BEAM `temporal_reasoning` & `event_ordering` |
 | **记忆更新** | 只回答更新后的当前有效事实 | LongMemEval、BEAM、MemBench、HaluMem 的动态更新题 |
 | **拒答** | 明确识别未提及内容并礼貌拒答 | LongMemEval `_abs` 拒答；BEAM `abstention`；HaluMem `Memory Boundary` |
 | **个性化** | 偏好已经明确提及，回答必须遵循 | LongMemEval `single-session-preference`；BEAM `preference_following` |
 
-> **不进入融合 6 类（保留在原生独立报告中）**：LoCoMo cat 3 开放域常识、BEAM `contradiction_resolution`/`instruction_following`/`summarization`、MemBench `highlevel`/`noisy`/`post_processing`、HaluMem `Memory Conflict`/`Generalization & Application`。
+> **不进入融合 6 类（保留在原生独立报告中）**：LoCoMo cat 3 开放域常识、BEAM `contradiction_resolution`/`instruction_following`/`summarization`、MemBench `highlevel`/`highlevel_rec`/`noisy`/`post_processing`、HaluMem `Memory Conflict`/`Generalization & Application`。
 
 分数和效率分别报告。无法裁决或评分失败的题目会影响评分覆盖率，含此类问题的结果不能作为正式融合成绩。完整配置及统计口径见 [实验与报告指南](docs/guide/experiments-and-reporting.md)。
 
