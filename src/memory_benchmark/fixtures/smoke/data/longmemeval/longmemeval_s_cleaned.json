@@ -1,0 +1,81 @@
+[
+  {
+    "question_id": "lme_smoke_fact",
+    "question_type": "single-session-user",
+    "question": "What musical instrument does the user play?",
+    "answer": "violin",
+    "question_date": "2024/05/10 (Fri) 10:00",
+    "haystack_session_ids": ["s_fact_1"],
+    "haystack_dates": ["2024/05/01 (Wed) 09:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "I have been practicing the violin for twenty minutes every evening.", "has_answer": true},
+        {"role": "assistant", "content": "Consistent daily practice really builds muscle memory on the violin."}
+      ]
+    ],
+    "answer_session_ids": ["s_fact_1"]
+  },
+  {
+    "question_id": "lme_smoke_update",
+    "question_type": "knowledge-update",
+    "question": "Which city does the user live in now?",
+    "answer": "Boston",
+    "question_date": "2024/05/12 (Sun) 11:00",
+    "haystack_session_ids": ["s_upd_1", "s_upd_2"],
+    "haystack_dates": ["2024/04/01 (Mon) 10:00", "2024/05/08 (Wed) 18:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "I currently live in Austin, Texas."}
+      ],
+      [
+        {"role": "user", "content": "Quick update: I relocated from Austin to Boston last week.", "has_answer": true}
+      ]
+    ],
+    "answer_session_ids": ["s_upd_2"]
+  },
+  {
+    "question_id": "lme_smoke_temporal",
+    "question_type": "temporal-reasoning",
+    "question": "How many days ago did the user start marathon training?",
+    "answer": "9 days ago",
+    "question_date": "2024/05/10 (Fri) 10:00",
+    "haystack_session_ids": ["s_temp_1"],
+    "haystack_dates": ["2024/05/01 (Wed) 09:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "Today I started my half-marathon training plan.", "has_answer": true}
+      ]
+    ],
+    "answer_session_ids": ["s_temp_1"]
+  },
+  {
+    "question_id": "lme_smoke_pref",
+    "question_type": "single-session-preference",
+    "question": "Can you recommend a dinner spot for me tonight?",
+    "answer": "Suggest a quiet vegetarian restaurant since the user strictly prefers vegetarian food and dislikes loud spaces.",
+    "question_date": "2024/05/11 (Sat) 16:00",
+    "haystack_session_ids": ["s_pref_1"],
+    "haystack_dates": ["2024/05/03 (Fri) 12:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "I follow a strict vegetarian diet and prefer quiet restaurants.", "has_answer": true}
+      ]
+    ],
+    "answer_session_ids": ["s_pref_1"]
+  },
+  {
+    "question_id": "lme_smoke_abs",
+    "question_type": "single-session-user",
+    "question": "What is my cat's middle name?",
+    "answer": "unanswerable",
+    "question_date": "2024/05/12 (Sun) 12:00",
+    "haystack_session_ids": ["s_abs_1"],
+    "haystack_dates": ["2024/05/04 (Sat) 14:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "I took my bicycle to the park for a short ride."}
+      ]
+    ],
+    "answer_session_ids": []
+  }
+]

@@ -245,7 +245,6 @@ def _turn_from_raw(raw_turn: object, session_number: int, turn_index: int) -> Tu
         turn_id=turn_id,
         speaker=speaker,
         content=content,
-        normalized_role=None,
         images=images,
         metadata=metadata,
     )

@@ -1,0 +1,32 @@
+# HaluMem Benchmark Profile (QA-only streaming protocol)
+# 来源说明见 docs/research/benchmark-protocols.md §5（当前仅覆盖 Question Answering 任务，
+# 严格按 after_session_id 交错执行，Judge 注入私有 key_memory_points 对齐 EVALUATION_PROMPT_FOR_QUESTION）。
+variant: "medium"
+streaming: true
+metrics:
+  - llm_judge
+
+llm:
+  answer:
+    temperature: 0.0
+    max_tokens: 1024
+  judge:
+    temperature: 0.0
+    max_tokens: 4096
+
+prompts:
+  judge_system: |
+    You are an evaluation expert for AI memory system question answering on HaluMem.
+    Based ONLY on the Question, Reference Answer, and Key Memory Points, classify the response:
+    - Verdict CORRECT (1.0): Semantically equivalent to Reference Answer, introduces no contradictions with Key Memory Points and no unsupported details that alter the conclusion.
+    - Verdict WRONG (0.0): Factual contradiction/hallucination against Reference Answer or Key Memory Points, or omission of necessary elements (including answering "I don't know" when Key Memory Points cover it, or guessing when Reference Answer is unknown).
+    - Verdict UNDECIDABLE (0.0): Insufficient reference anchor to verify objectively; route to human review.
+
+    Return ONLY valid JSON matching the schema:
+    {"reason": "factual verification against Key Memory Points and Reference Answer", "verdict": "CORRECT" | "WRONG" | "UNDECIDABLE"}
+  judge_user: |
+    [Question]: {question}
+    [Reference Answer]: {gold_answer}
+    [Key Memory Points]:
+    {key_memory_points}
+    [Memory System Response]: {predicted_answer}

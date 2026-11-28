@@ -29,6 +29,14 @@ where = ["src"]
 include = ["memory_benchmark*"]
 exclude = ["benchmarks*", "docs*", "models*", "tests*"]
 
+[tool.setuptools.package-data]
+memory_benchmark = [
+    "fixtures/smoke/data/**/*",
+    "fixtures/smoke/data/**/**/*",
+    "fixtures/smoke/data/**/**/**/*",
+    "fixtures/smoke/data/**/**/**/**/*",
+]
+
 [tool.uv]
 package = true
 

@@ -1,20 +1,21 @@
 """C/S 架构标准化记忆评测中间层协议 (`MemoryProvider` & `Result[T]`) 与客户端实现。
 
-本模块定义评测框架（Bench）与被测记忆服务（Method Server / Docker）之间的唯一标准契约与内置客户端：
-1. 仿 Spring Boot 的泛型响应封装 `Result[T]`：将协议状态码 (`code=200`)、消息 (`message`)、
-   耗时 (`latency_ms`) 与纯业务载荷 (`data: T`) 彻底解耦；
-2. 极简双方法抽象接口 `MemoryProvider`：仅包含 `ingest`（按单个 `Session` 写入对话轮次列表）
+本模块定义评测框架（MemBridge）与被测记忆服务（Memory Server / Docker）之间的唯一标准契约：
+1. 泛型响应封装 `Result[T]`：将协议状态码 (`code=200`)、消息 (`message`)、
+   服务端自报耗时 (`latency_ms`) 与纯业务载荷 (`data: T`) 彻底解耦；
+2. 极简双方法抽象接口 `MemoryProvider`：仅包含 `ingest`（按单个 `Session` 写入有序对话轮次）
    与 `retrieve`（按问题检索并返回 `RetrievePayload(formatted_memory)`），每次调用均显式传递
-   `isolation_key` 由被测服务自行管理存储隔离；
-3. 标准远程客户端 `HttpMemoryProvider`（通过 `POST /ingest` 与 `POST /retrieve` 调用任意记忆容器）
-   与本地测试桩 `MockMemoryProvider`。
+   `isolation_key` 由被测服务管理记忆空间隔离；
+3. 标准 HTTP 请求显式白名单序列化，不透传 `metadata`、`private_metadata`、`images`、
+   `normalized_role`、`top_k`、`question_id`、选项、标准答案或证据标注；
+4. 幂等由 `(isolation_key, session_id)` 唯一标识，写入路径不盲目重试可能已提交的超时请求。
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import threading
 import time
@@ -31,21 +32,27 @@ HttpTransport = Callable[[str, dict[str, Any], float | None], dict[str, Any]]
 SUPPORTED_METHODS: tuple[str, ...] = ("mock", "http")
 
 
-def _require_text(value: str, field_name: str) -> None:
+def _require_text(value: Any, field_name: str) -> None:
     """校验必填文本字段非空。"""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_name} must not be blank")
 
 
+def _optional_text_or_none(value: Any, field_name: str) -> None:
+    """校验可选时间/文本字段为 str 或 None。"""
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string or None")
+
+
 @dataclass(frozen=True)
 class Result(Generic[T]):
-    """统一服务响应包装类（对齐 Spring Boot `Result<T>` 设计规范）。
+    """统一服务响应包装类。
 
     字段:
-        code: 状态码，200 表示成功，非 200（如 400/500/504）表示异常。
+        code: 状态码，200 表示成功，非 200（如 400/500/502/504）表示异常。
         message: 状态描述或异常原因说明。
         data: 泛型业务数据载荷（`ingest` 为 `None`，`retrieve` 为 `RetrievePayload`）。
-        latency_ms: 服务端自报的处理耗时（毫秒）。响应里没有该字段时为 None，不用客户端耗时填上。
+        latency_ms: 服务端自报的处理耗时（毫秒）。响应里缺失或为 null 时保持 None，不用客户端耗时填补。
     """
 
     code: int = 200
@@ -91,7 +98,7 @@ class Result(Generic[T]):
         return cls(code=code, message=message, data=None, latency_ms=latency_ms)
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为标准 JSON 字典（供 HTTP 传输或日志落盘）。"""
+        """序列化为标准 JSON 字典。"""
         serialized_data: Any = self.data
         if hasattr(self.data, "to_dict") and callable(getattr(self.data, "to_dict")):
             serialized_data = self.data.to_dict()
@@ -109,17 +116,22 @@ class IngestRequest:
 
     isolation_key: str
     session: Session
-    metadata: dict[str, Any] = field(default_factory=dict)
-    idempotency_key: str | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.isolation_key, "isolation_key")
         if not isinstance(self.session, Session):
             raise ValueError("session must be a Session instance")
-        if self.idempotency_key is not None:
-            _require_text(self.idempotency_key, "idempotency_key")
-        validate_no_private_keys(self.session.to_dict())
-        validate_no_private_keys(self.metadata)
+        _require_text(self.session.session_id, "session.session_id")
+        _optional_text_or_none(self.session.session_time, "session.session_time")
+        for idx, turn in enumerate(self.session.turns):
+            if not isinstance(turn, Turn):
+                raise ValueError(f"session.turns[{idx}] must be a Turn instance")
+            _require_text(turn.turn_id, f"session.turns[{idx}].turn_id")
+            _require_text(turn.speaker, f"session.turns[{idx}].speaker")
+            if not isinstance(turn.content, str):
+                raise ValueError(f"session.turns[{idx}].content must be a string")
+            _optional_text_or_none(turn.turn_time, f"session.turns[{idx}].turn_time")
+        validate_no_private_keys(self.to_dict())
 
     @property
     def session_id(self) -> str:
@@ -137,50 +149,50 @@ class IngestRequest:
         return self.session.turns
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为 JSON 请求体字典（供 HTTP `POST /ingest` 发送）。"""
-        payload = {
+        """按显式白名单序列化为 JSON 请求体字典（供 HTTP `POST /ingest` 发送）。"""
+        return {
             "isolation_key": self.isolation_key,
-            "session": self.session.to_dict(),
-            "metadata": dict(self.metadata),
+            "session": {
+                "session_id": self.session.session_id,
+                "session_time": self.session.session_time,
+                "turns": [
+                    {
+                        "turn_id": turn.turn_id,
+                        "speaker": turn.speaker,
+                        "content": turn.content,
+                        "turn_time": turn.turn_time,
+                    }
+                    for turn in self.session.turns
+                ],
+            },
         }
-        if self.idempotency_key:
-            payload["idempotency_key"] = self.idempotency_key
-        return payload
 
 
 @dataclass(frozen=True)
 class RetrieveRequest:
-    """单次记忆检索请求。"""
+    """单次记忆检索请求（不传 top_k、question_id、metadata、选项或标准答案）。"""
 
     isolation_key: str
     query: str
     question_time: str | None = None
-    top_k: int = 10
-    question_id: str | None = None
-    metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require_text(self.isolation_key, "isolation_key")
         _require_text(self.query, "query")
-        if self.top_k <= 0:
-            raise ValueError("top_k must be positive")
-        validate_no_private_keys(self.metadata)
+        _optional_text_or_none(self.question_time, "question_time")
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为 JSON 请求体字典（供 HTTP `POST /retrieve` 发送）。"""
+        """按显式白名单序列化为 JSON 请求体字典（供 HTTP `POST /retrieve` 发送）。"""
         return {
             "isolation_key": self.isolation_key,
             "query": self.query,
             "question_time": self.question_time,
-            "top_k": self.top_k,
-            "question_id": self.question_id,
-            "metadata": dict(self.metadata),
         }
 
 
 @dataclass(frozen=True)
 class RetrievePayload:
-    """记忆检索返回的纯业务载荷（仅包含格式化后的记忆上下文）。"""
+    """记忆检索返回的纯业务载荷（仅包含格式化后的记忆文本）。"""
 
     formatted_memory: str
 
@@ -196,7 +208,7 @@ class MemoryProvider(ABC):
     """极简双方法记忆评测中间层协议。
 
     被测记忆系统（无论是远程 HTTP Server/Docker 容器，还是本地 Mock 实现）
-    均只需实现 `ingest` 与 `retrieve` 两个方法，并根据 `isolation_key` 自行管理记忆隔离。
+    均只需实现 `ingest` 与 `retrieve` 两个方法，并根据 `isolation_key` 管理记忆隔离。
     """
 
     @abstractmethod
@@ -210,14 +222,64 @@ class MemoryProvider(ABC):
         raise NotImplementedError
 
 
+def _is_connection_refused_error(exc: BaseException) -> bool:
+    """判断异常是否发生在 TCP 建连被拒阶段（请求字节尚未送达服务端，可安全重试）。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, ConnectionRefusedError)
+    return False
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """判断异常是否为超时（请求可能已进入服务端处理，非幂等写入不应盲目重试）。"""
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, TimeoutError)
+    return False
+
+
+def _parse_http_error_response(exc: urllib.error.HTTPError) -> dict[str, Any]:
+    error_text = exc.read().decode("utf-8", errors="replace")
+    try:
+        parsed_err = json.loads(error_text)
+        if isinstance(parsed_err, dict):
+            raw_code = parsed_err.get("code")
+            try:
+                err_code = int(raw_code) if raw_code is not None and not isinstance(raw_code, bool) else int(exc.code)
+            except (TypeError, ValueError):
+                err_code = int(exc.code)
+            if err_code < 400:
+                err_code = int(exc.code)
+            parsed_err["code"] = err_code
+            parsed_err.setdefault("message", str(exc.reason))
+            return parsed_err
+    except json.JSONDecodeError:
+        pass
+    return {
+        "code": int(exc.code),
+        "message": f"HTTP {exc.code}: {error_text or exc.reason}",
+        "data": None,
+    }
+
+
 def _default_urllib_transport(
     url: str,
     payload: dict[str, Any],
     timeout_seconds: float | None,
     max_retries: int = 3,
     headers: Mapping[str, str] | None = None,
+    *,
+    retry_on_ambiguous_result: bool = True,
 ) -> dict[str, Any]:
-    """使用标准库 urllib 发送 JSON POST 请求并解析 JSON 响应，具备抗高并发短暂网络重试机制。"""
+    """使用标准库 urllib 发送 JSON POST 请求并解析 JSON 响应。
+
+    重试策略边界：
+    - 总是有限重试明确未提交的瞬态过载/建连拒绝（HTTP 429/503、ConnectionRefusedError）；
+    - 仅当 `retry_on_ambiguous_result=True`（例如只读的 `/retrieve`，或显式声明幂等的 `/ingest`）
+      时才重试 `502`/`504`/`TimeoutError`/其他传输异常，防止对非幂等写入造成重复入库。
+    """
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     last_error_message = ""
     request_headers = {
@@ -226,11 +288,11 @@ def _default_urllib_transport(
     }
     if headers:
         request_headers.update(dict(headers))
-    idempotency_key = payload.get("idempotency_key")
-    if isinstance(idempotency_key, str) and idempotency_key.strip():
-        request_headers.setdefault("Idempotency-Key", idempotency_key.strip())
 
-    for attempt in range(max_retries):
+    attempts = max(1, int(max_retries))
+    retryable_http_codes = (429, 502, 503, 504) if retry_on_ambiguous_result else (429, 503)
+
+    for attempt in range(attempts):
         req = urllib.request.Request(
             url=url,
             data=body,
@@ -243,34 +305,22 @@ def _default_urllib_transport(
                 status_code = resp.status
                 break
         except urllib.error.HTTPError as exc:
-            if exc.code in (429, 502, 503, 504) and attempt < max_retries - 1:
+            if exc.code in retryable_http_codes and attempt < attempts - 1:
                 time.sleep(0.5 * (2**attempt))
                 continue
-            error_text = exc.read().decode("utf-8", errors="replace")
-            try:
-                parsed_err = json.loads(error_text)
-                if isinstance(parsed_err, dict):
-                    err_code = int(parsed_err.get("code") or exc.code)
-                    if err_code < 400:
-                        err_code = int(exc.code)
-                    parsed_err["code"] = err_code
-                    parsed_err.setdefault("message", str(exc.reason))
-                    return parsed_err
-            except json.JSONDecodeError:
-                pass
-            return {
-                "code": int(exc.code),
-                "message": f"HTTP {exc.code}: {error_text or exc.reason}",
-                "data": None,
-            }
+            return _parse_http_error_response(exc)
         except (urllib.error.URLError, ConnectionError, OSError, TimeoutError) as exc:
             last_error_message = str(exc)
-            if attempt < max_retries - 1:
+            is_timeout = _is_timeout_error(exc)
+            can_retry = retry_on_ambiguous_result or _is_connection_refused_error(exc)
+            if can_retry and attempt < attempts - 1:
                 time.sleep(0.5 * (attempt + 1))
                 continue
+            error_code = 504 if is_timeout else 503
+            label = "Timeout" if is_timeout else "Network error"
             return {
-                "code": 503,
-                "message": f"Network error calling {url} after {max_retries} attempts: {last_error_message}",
+                "code": error_code,
+                "message": f"{label} calling {url} after {attempt + 1} attempt(s): {last_error_message}",
                 "data": None,
             }
     else:
@@ -299,11 +349,21 @@ def _default_urllib_transport(
     return parsed
 
 
-def _server_latency_ms(raw_resp: Mapping[str, Any]) -> float | None:
-    """只读取服务端自报的 latency_ms。缺字段或 null 保持 None，0 保留为 0。"""
+def _parse_server_latency_ms(raw_resp: Mapping[str, Any]) -> float | None:
+    """只读取服务端自报的 latency_ms。缺字段或 null 保持 None，0 保留为 0.0。"""
     if "latency_ms" not in raw_resp or raw_resp.get("latency_ms") is None:
         return None
-    return float(raw_resp["latency_ms"])
+    value = raw_resp["latency_ms"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError("Protocol error: latency_ms must be a non-negative number or null")
+    return float(value)
+
+
+def _parse_response_code(raw_resp: Mapping[str, Any]) -> int:
+    raw_code = raw_resp.get("code", 200)
+    if isinstance(raw_code, bool) or not isinstance(raw_code, int):
+        raise ValueError("Protocol error: response code must be an integer")
+    return raw_code
 
 
 class HttpMemoryProvider(MemoryProvider):
@@ -316,117 +376,132 @@ class HttpMemoryProvider(MemoryProvider):
         timeout_seconds: float | None = 1800.0,
         transport: HttpTransport | None = None,
         headers: Mapping[str, str] | None = None,
+        max_retries: int = 3,
+        retry_ambiguous_ingest: bool = False,
     ) -> None:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url must be a non-empty string")
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive or None")
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1")
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.headers = dict(headers or {})
-        if transport is None:
-            extra_headers = dict(self.headers)
+        self.max_retries = max_retries
+        self.retry_ambiguous_ingest = retry_ambiguous_ingest
+        self._custom_transport = transport
 
-            def _transport(
-                url: str,
-                payload: dict[str, Any],
-                timeout: float | None,
-                _headers: Mapping[str, str] = extra_headers,
-            ) -> dict[str, Any]:
-                return _default_urllib_transport(
-                    url,
-                    payload,
-                    timeout,
-                    headers=_headers,
-                )
-
-            self._transport: HttpTransport = _transport
-        else:
-            self._transport = transport
+    def _call_endpoint(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        retry_on_ambiguous_result: bool,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{endpoint}"
+        if self._custom_transport is not None:
+            return self._custom_transport(url, payload, self.timeout_seconds)
+        return _default_urllib_transport(
+            url,
+            payload,
+            self.timeout_seconds,
+            max_retries=self.max_retries,
+            headers=self.headers,
+            retry_on_ambiguous_result=retry_on_ambiguous_result,
+        )
 
     def ingest(self, request: IngestRequest) -> Result[None]:
         """调用远程 `POST /ingest` 接口写入一个 Session 的对话历史。"""
-        url = f"{self.base_url}/ingest"
-        raw_resp = self._transport(url, request.to_dict(), self.timeout_seconds)
-
-        code = int(raw_resp.get("code", 200))
-        message = str(raw_resp.get("message") or ("ok" if code == 200 else "error"))
-        return Result(
-            code=code,
-            message=message,
-            data=None,
-            latency_ms=_server_latency_ms(raw_resp),
+        raw_resp = self._call_endpoint(
+            "/ingest",
+            request.to_dict(),
+            retry_on_ambiguous_result=self.retry_ambiguous_ingest,
         )
+        if not isinstance(raw_resp, Mapping):
+            return Result.fail(
+                code=502,
+                message="Protocol error: ingest response must be a JSON object",
+                latency_ms=None,
+            )
+        try:
+            code = _parse_response_code(raw_resp)
+            latency_ms = _parse_server_latency_ms(raw_resp)
+        except ValueError as exc:
+            return Result.fail(code=502, message=str(exc), latency_ms=None)
+
+        message = str(raw_resp.get("message") or ("ok" if code == 200 else "error"))
+        if code != 200:
+            return Result.fail(code=code, message=message, latency_ms=latency_ms)
+        return Result.ok(None, message=message, latency_ms=latency_ms)
 
     def retrieve(self, request: RetrieveRequest) -> Result[RetrievePayload]:
         """调用远程 `POST /retrieve` 接口检索记忆并返回 `Result[RetrievePayload]`。"""
-        url = f"{self.base_url}/retrieve"
-        raw_resp = self._transport(url, request.to_dict(), self.timeout_seconds)
+        raw_resp = self._call_endpoint(
+            "/retrieve",
+            request.to_dict(),
+            retry_on_ambiguous_result=True,
+        )
+        if not isinstance(raw_resp, Mapping):
+            return Result.fail(
+                code=502,
+                message="Protocol error: retrieve response must be a JSON object",
+                latency_ms=None,
+            )
+        try:
+            code = _parse_response_code(raw_resp)
+            latency_ms = _parse_server_latency_ms(raw_resp)
+        except ValueError as exc:
+            return Result.fail(code=502, message=str(exc), latency_ms=None)
 
-        code = int(raw_resp.get("code", 200))
         message = str(raw_resp.get("message") or ("ok" if code == 200 else "error"))
-        latency_ms = _server_latency_ms(raw_resp)
-
         if code != 200:
             return Result.fail(code=code, message=message, latency_ms=latency_ms)
 
         data_obj = raw_resp.get("data")
-        if isinstance(data_obj, dict):
-            if "formatted_memory" not in data_obj or not isinstance(
-                data_obj.get("formatted_memory"), str
-            ):
-                return Result.fail(
-                    code=502,
-                    message=(
-                        "Protocol error: a successful retrieve response requires "
-                        "data.formatted_memory as a string. An empty string is a "
-                        "valid empty retrieval; a missing or non-string field is not."
-                    ),
-                    latency_ms=latency_ms,
-                )
-            formatted_memory = data_obj["formatted_memory"]
-        elif isinstance(data_obj, str):
-            formatted_memory = data_obj
-        else:
+        if (
+            not isinstance(data_obj, Mapping)
+            or "formatted_memory" not in data_obj
+            or not isinstance(data_obj.get("formatted_memory"), str)
+        ):
             return Result.fail(
                 code=502,
                 message=(
                     "Protocol error: a successful retrieve response requires "
-                    "data.formatted_memory"
+                    "data.formatted_memory as a string. An empty string is a "
+                    "valid empty retrieval; a missing or non-string field is not."
                 ),
                 latency_ms=latency_ms,
             )
 
         return Result.ok(
-            RetrievePayload(formatted_memory=formatted_memory),
+            RetrievePayload(formatted_memory=data_obj["formatted_memory"]),
             message=message,
             latency_ms=latency_ms,
         )
 
 
 class MockMemoryProvider(MemoryProvider):
-    """基于内存字典的 `MemoryProvider` 参考实现（用于契约测试与离线冒烟验证）。"""
+    """基于内存字典的 `MemoryProvider` 测试桩（按 `(isolation_key, session_id)` 幂等）。"""
 
     def __init__(
         self,
-        context_by_question_id: Mapping[str, str] | None = None,
+        context_by_query: Mapping[str, str] | None = None,
         default_context: str | None = None,
     ) -> None:
-        self.context_by_question_id = dict(context_by_question_id or {})
+        self.context_by_query = dict(context_by_query or {})
         self.default_context = default_context
         self.ingested_sessions_by_key: dict[str, list[str]] = {}
         self.turns_by_key: dict[str, list[str]] = {}
-        self._completed_idempotency_keys: set[str] = set()
+        self._completed_session_keys: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
 
     def ingest(self, request: IngestRequest) -> Result[None]:
-        """将一个 Session 的全部 Turn 按 `isolation_key` 存入内存。"""
+        """将一个 Session 的全部 Turn 按 `isolation_key` 存入内存，重复 `(isolation_key, session_id)` 忽略。"""
         start = time.perf_counter()
+        dedupe_key = (request.isolation_key, request.session_id)
         with self._lock:
-            if (
-                request.idempotency_key
-                and request.idempotency_key in self._completed_idempotency_keys
-            ):
+            if dedupe_key in self._completed_session_keys:
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
                 return Result.ok(
                     None,
@@ -437,27 +512,22 @@ class MockMemoryProvider(MemoryProvider):
             self.ingested_sessions_by_key.setdefault(key, []).append(request.session_id)
             bucket = self.turns_by_key.setdefault(key, [])
             for turn in request.turns:
-                speaker = turn.speaker or turn.normalized_role or "speaker"
-                bucket.append(f"{speaker}: {turn.content}")
-            if request.idempotency_key:
-                self._completed_idempotency_keys.add(request.idempotency_key)
+                bucket.append(f"{turn.speaker}: {turn.content}")
+            self._completed_session_keys.add(dedupe_key)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return Result.ok(None, latency_ms=elapsed_ms)
 
     def retrieve(self, request: RetrieveRequest) -> Result[RetrievePayload]:
-        """按 `isolation_key` 检索已写入的对话上下文并封装为 `Result[RetrievePayload]`。"""
+        """按 `isolation_key` 返回已写入的对话上下文并封装为 `Result[RetrievePayload]`。"""
         start = time.perf_counter()
-        context: str | None = None
         with self._lock:
-            if request.question_id:
-                context = self.context_by_question_id.get(request.question_id)
+            context = self.context_by_query.get(request.query)
             if context is None:
-                stored_turns = list(self.turns_by_key.get(request.isolation_key, []))
-                context = (
-                    self.default_context
-                    or "\n".join(stored_turns)
-                    or f"mock-context-for:{request.query}"
-                )
+                if self.default_context is not None:
+                    context = self.default_context
+                else:
+                    stored_turns = list(self.turns_by_key.get(request.isolation_key, []))
+                    context = "\n".join(stored_turns)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return Result.ok(
             RetrievePayload(formatted_memory=context),
@@ -481,7 +551,7 @@ def create_provider(
 
     if normalized == "mock" and "base_url" not in cfg:
         return MockMemoryProvider(
-            context_by_question_id=cfg.get("context_by_question_id"),
+            context_by_query=cfg.get("context_by_query"),
             default_context=cfg.get("default_context"),
         )
 

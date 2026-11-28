@@ -88,11 +88,15 @@ def build_prompt_variable_pool(
 
     if extra:
         for k, v in extra.items():
-            pool[k] = str(v)
+            if isinstance(v, list):
+                formatted_value = "\n".join(f"- {item}" for item in v)
+            else:
+                formatted_value = str(v)
+            pool[k] = formatted_value
             if k == "rubric_item":
-                pool["rubric"] = str(v)
+                pool["rubric"] = formatted_value
             elif k == "key_memory_points":
-                pool["key_points"] = str(v)
+                pool["key_points"] = formatted_value
 
     return pool
 

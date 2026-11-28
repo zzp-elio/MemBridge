@@ -160,6 +160,15 @@ def validate_conversation(conversation: Conversation) -> None:
             )
         if not question.text:
             raise DatasetValidationError(f"{question.question_id}: question text is required")
+        if question.after_session_id is not None:
+            if not isinstance(question.after_session_id, str) or not question.after_session_id.strip():
+                raise DatasetValidationError(
+                    f"{question.question_id}: after_session_id must be non-empty when provided"
+                )
+            if question.after_session_id not in seen_session_ids:
+                raise DatasetValidationError(
+                    f"{question.question_id}: unknown after_session_id '{question.after_session_id}'"
+                )
         if question.question_id not in conversation.gold_answers:
             raise DatasetValidationError(f"{question.question_id}: missing GoldAnswerInfo")
 

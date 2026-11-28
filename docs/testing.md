@@ -1,8 +1,59 @@
-# MemBridge 测试约定
+# MemBridge 测试说明与质量门禁
 
-- `uv run pytest` 默认离线，假模型、临时文件、本地 loopback HTTP；不得调用真实外部服务。
-- 真正的 smoke 由用户显式运行，复用正式流水线与固定极小样本；错误答案不等于运行失败。真实 API 未授权不调用。
-- 并发正确性测试使用同步原语及实际请求事件，验证重叠、上限、保序、隔离、失败和持久化；不做大规模压测。
-- 每张任务卡记录实际命令、通过/失败/跳过和限制；不得以 CI 通过冒充真实模型评测完成。
+> 默认离线 `uv run pytest` **不调用任何外部 LLM API 或远程 Memory Server**：全部自动化验证通过本地 `MockMemoryProvider`、本地 loopback `ThreadingHTTPServer`、本地 Fake OpenAI `/v1/chat/completions` Stub 与离线人工合成分数完成。
 
-当前为约定初稿，task-004 补充实际命令、fixture 和用例索引。
+## 1. 测试运行命令
+
+```bash
+# 运行全部默认离线单测与集成测试（自动跳过需要本地 data/ 且标记 not api）
+uv run pytest -v
+
+# 按标记分层运行
+uv run pytest -m unit -v
+uv run pytest -m integration -v
+
+# 任务卡与文档一致性检查
+uv run python scripts/check_tasks.py
+git diff --check
+```
+
+## 2. 按业务模块组织的测试索引
+
+| 测试模块 | 验证的核心行为 | 防止的真实问题 |
+|---|---|---|
+| [`tests/test_core_entities_and_validators.py`](../tests/test_core_entities_and_validators.py) | `Question`/`Session`/`Conversation`/`Dataset` 公私隔离；`after_session_id` 引用校验；6 类能力映射与未映射返回 `None`；安全模板变量注入与列表型 rubric 渲染 | 标准答案/私有 metadata 泄露给被测方；未知 `after_session_id` 静默滑成尾题；Prompt 出现 `{...}` 残留或 JSON 花括号引发 `KeyError` |
+| [`tests/test_config.py`](../tests/test_config.py) | 嵌套环境变量占位符解析；`configs/application.yaml` + `configs/benchmarks/*.yaml` + `configs/suite.yaml` 层级覆盖；API Key 脱敏；`--print-config` | `api_key` 明文进入日志/traceback/snapshot；profile 配置覆盖失效；单 benchmark 默认 `variant`/`metrics`/`streaming` 读取错误 |
+| [`tests/test_provider_protocol.py`](../tests/test_provider_protocol.py) | `Result[T]` 成功与错误语义；`IngestRequest`/`RetrieveRequest` 严格 JSON 字段白名单；空记忆 `""` 与非字符串/缺失 `formatted_memory` 区分；读写差异化重试边界；`latency_ms` 不被客户端耗时覆盖；`examples/memory_server.py` 真实 HTTP Socket 往返 | 透传 `metadata`/`top_k`/`question_id`/`is_last_session`；将空记忆误判崩溃或忽略非字符串协议错；对已提交超时的 `/ingest` 盲目重试导致重复写入；缺失服务端耗时时伪造为客户端时间 |
+| [`tests/test_benchmark_adapters.py`](../tests/test_benchmark_adapters.py) | 原生 Adapter 保留未映射 6 类题目并统计 `mapped_six_capability_question_count`/`unmapped_question_count`；5 套打包 smoke fixture 通过正式原生 Adapter 加载；本地 `data/` 完整五基准加载与 HaluMem `key_memory_points` 注入 | `load()` 前置删题破坏独立评测；`MemBenchAdapter(limit=1)` 遇到未映射题空转；smoke fixture 格式与真实上游 Adapter 契约脱节 |
+| [`tests/test_readers_and_evaluators.py`](../tests/test_readers_and_evaluators.py) | `ExactMatch` 整 token 选择题判分；Pydantic 双模式 (`binary` vs `rubric` 0/0.5/1.0) 与 `UNDECIDABLE`/`JUDGE_ERROR`；BEAM rubric / LongMemEval `task_judge_prompts` & `Current Date` / HaluMem `key_memory_points` / MemBench 选项拼接；`ContextLengthExceededError` 显式报错 | 二元裁判输出非法 `PARTIAL`；模型上下文超限被静默截断并冒充同一协议结果；LongMemEval 拒答/时序与 BEAM 事件排序走错 Prompt 分支 |
+| [`tests/test_runners_and_concurrency.py`](../tests/test_runners_and_concurrency.py) | 全流程 Runner、非 200 报错、客户端 vs 服务端耗时分离、缺失记 0 与 `UNDECIDABLE` 统一分母、静态 `run` 与 `ingest`+`query`+`eval` 语义等价；HaluMem 严格交错与禁拆段；`ThreadingHTTPServer` + `threading.Barrier` 并发测试（静态 `w=2/3` 与流式 503 重试/单对话故障隔离） | 用睡秒数猜并发导致假阳性；同一 `isolation_key` 内乱序发送 session 或泄露未来 session；跨空间数据串联；单对话失败导致整批丢失 |
+| [`tests/test_reporting_and_aggregate.py`](../tests/test_reporting_and_aggregate.py) | Conversation 完成即增量落盘防中断丢结果；静态 `query` 复用前一致性核验；离线 `answer`/`eval` 记录真实生效配置并检测陈旧评分 SHA-256；LongMemEval `task_averaged_score`；跨五基准全题池 `micro_average` 与正式准入/兼容校验及 `--diagnostic` | 误用 5 基准均分的宏平均掩盖题量差异；离线重评沿用旧配置；`answer` 重跑后误聚合旧评分；`smoke`/`mock`/`subset`/模型与 Prompt 变更混入正式融合报告 |
+| [`tests/test_cli_and_smoke.py`](../tests/test_cli_and_smoke.py) | 全量 CLI 子命令参数、run_id 冲突拒绝与流式分阶段守卫；真实本地 HTTP 服务 + 本地 Fake `/v1/chat/completions` Stub 跑通五基准 12 题固定 smoke (`w=1` 与 `w=2`)；合法空记忆/错答/`UNDECIDABLE` 与协议错/`JUDGE_ERROR`/目录冲突退出码验证；README 与指南相对链接/路径防漂移 | CLI 静默吞掉协议或裁判解析错误返回 0；`run -b all --smoke` 遗漏分支；文档路径漂移 |
+
+## 3. 固定冒烟测试集 (`--smoke`)
+
+冒烟原始数据打包在 `src/memory_benchmark/fixtures/smoke/data/`，随源码与安装包分发，复用完全相同的原生 Adapter、HTTP Provider、`FrameworkAnswerReader`、`Evaluator`、Runner 与诊断报告代码。
+
+| Benchmark | Variant | 对话数 | Session 数 | 题数 | 覆盖要点 |
+|---|---|---:|---:|---:|---|
+| `locomo` | `locomo10` | 2 | 3 (2 + 1) | 2 | 多隔离空间、跨 2 个 session、真实具名 speaker (`Caroline`/`Melanie`/`Alice`/`Bob`)、`f1` + `llm_judge` |
+| `longmemeval` | `s_cleaned` | 5 | 6 | 5 | `single-session-user`、`knowledge-update`、`temporal-reasoning`、`single-session-preference`、`_abs` 拒答 |
+| `beam` | `100k` | 1 | 2 | 2 | HF Arrow 格式、`->->` 尾标记清理、`information_extraction` + `event_ordering` 三档 `rubric` |
+| `membench` | `0_10k` | 1 | 1 | 1 | Trajectory 4 文件格式、选项 `A/B/C/D`、`exact_match` |
+| `halumem` | `medium` | 1 | 2 | 2 | 按 `after_session_id` 交错 `ingest->retrieve`、`key_memory_points` 注入 |
+| **合计** | - | **10** | **14** | **12** | **默认配置下约 12 次 Answer + 11 次 Judge（MemBench 为 EM）** |
+
+手动对接真实外部 Memory Server 与真实 LLM 执行显式冒烟（需用户已配置 `.env` 密钥并明确决定发起 API 调用）：
+
+```bash
+uv run membridge run -b all --smoke -u http://127.0.0.1:8002 -w 2
+```
+
+- 正常退出判定：允许答案错误、合法空记忆 `""` 或可解析 `UNDECIDABLE`（终端 stderr 输出人工复核提示）；若发生 HTTP 协议错误、裁判输出无法解析（`judge_error_count > 0`）或产物保存失败，CLI 返回非零退出码。
+- 冒烟运行生成的 `manifest.json` 标记 `is_smoke=true`，汇总报告标记 `formal_eligible=false`，**禁止作为正式融合报告输入**。
+
+## 4. 离线验证边界（未在本测试套中声称已验证的内容）
+
+1. **真实付费外部 LLM API 准确率**：默认测试不访问真实 OpenAI/第三方模型接口；离线 Judge 通过行为与 Pydantic/正则解析测试，不能代替真实大模型在全量数据集上的分数。
+2. **外部真实 Memory Server（Mem0、LightMem、MemoryOS、SimpleMem、AMem 等）**：协议边界已由本地 HTTP 服务与 [`examples/memory_server.py`](../examples/memory_server.py) 验证，但上述外部系统的真实 Docker 服务行为与性能在本测试中未运行。
+3. **大规模长上下文与生产负载压测**：并发测试关注 `Barrier` 重叠、并发上限与因果隔离正确性，不做千并发吞吐压测；真实实验的 API 成本与延迟依赖用户环境与模型服务。

@@ -86,7 +86,6 @@ class MemBenchAdapter(BenchmarkAdapter):
 
         conversations: list[Conversation] = []
         total_raw_trajectories = 0
-        scored_conversations_count = 0
         source_fully_scanned = True
         for source_relative_path in self.source_relative_paths:
             raw_data = self.load_json(*source_relative_path.parts)
@@ -119,15 +118,13 @@ class MemBenchAdapter(BenchmarkAdapter):
                     source_relative_path=source_relative_path,
                 )
                 conversations.append(conv)
-                if any(q.unified_capability is not None for q in conv.questions):
-                    scored_conversations_count += 1
-                    if reached_limit(scored_conversations_count, limit):
-                        source_fully_scanned = False
-                        return self._dataset(
-                            conversations,
-                            total_raw_trajectories=total_raw_trajectories,
-                            source_fully_scanned=source_fully_scanned,
-                        )
+                if reached_limit(len(conversations), limit):
+                    source_fully_scanned = False
+                    return self._dataset(
+                        conversations,
+                        total_raw_trajectories=total_raw_trajectories,
+                        source_fully_scanned=source_fully_scanned,
+                    )
 
         return self._dataset(
             conversations,
@@ -320,7 +317,6 @@ def _turns_from_step(
             _build_step_turn(
                 turn_id=f"{step_number}:user",
                 speaker="user",
-                normalized_role="user",
                 content=user_text,
                 step_index=step_index,
                 step_number=step_number,
@@ -329,8 +325,7 @@ def _turns_from_step(
             ),
             _build_step_turn(
                 turn_id=f"{step_number}:assistant",
-                speaker="agent",
-                normalized_role="assistant",
+                speaker="assistant",
                 content=agent_text,
                 step_index=step_index,
                 step_number=step_number,
@@ -348,7 +343,6 @@ def _turns_from_step(
             _build_step_turn(
                 turn_id=str(step_number),
                 speaker="user",
-                normalized_role="user",
                 content=content,
                 step_index=step_index,
                 step_number=step_number,
@@ -365,7 +359,6 @@ def _build_step_turn(
     *,
     turn_id: str,
     speaker: str,
-    normalized_role: str,
     content: str,
     step_index: int,
     step_number: int,
@@ -383,7 +376,6 @@ def _build_step_turn(
     return Turn(
         turn_id=turn_id,
         speaker=speaker,
-        normalized_role=normalized_role,
         content=content,
         turn_time=turn_time,
         metadata=metadata,

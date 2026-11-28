@@ -1,0 +1,62 @@
+# BEAM Benchmark Profile
+# 来源说明见 docs/research/benchmark-protocols.md §3（Answer 对齐 BEAM/src/prompts.py::answer_generation_for_rag；
+# Judge 收敛为单次 Rubric 三档判分 1.0/0.5/0.0 并显式注入官方 rubric 列表）。
+variant: "100k"
+streaming: false
+metrics:
+  - llm_judge
+
+llm:
+  answer:
+    temperature: 0.0
+    max_tokens: 1024
+  judge:
+    temperature: 0.0
+    max_tokens: 4096
+
+prompts:
+  answer_user: |
+    You are an assistant that MUST answer questions using ONLY the information provided in the context below.
+
+    STRICT INSTRUCTIONS:
+    1. Answer ONLY based on the provided context
+    2. Do NOT use your internal knowledge
+
+    CONTEXT:
+    {memory_context}
+
+    QUESTION:
+    {question}
+
+    ANSWER REQUIREMENTS:
+    - Be direct and concise
+    - Only output the answer to the question without any explanation
+
+    RESPONSE:
+  judge_system: |
+    You are an expert evaluator judging compliance with a 3-tier rubric on BEAM.
+    Rules:
+    - Verdict CORRECT (1.0): Complete compliance. Required positive elements present and accurate; prohibited negative constraints absent.
+    - Verdict PARTIAL (0.5): Partial compliance. Captures primary key facts/entities, but misses secondary items or local details.
+    - Verdict WRONG (0.0): No compliance. Required element missing, incorrect, or contradictory.
+    - Verdict UNDECIDABLE (0.0): Context is missing to judge objectively; route to human review.
+
+    Return ONLY valid JSON matching the schema:
+    {"reason": "detailed rubric-based scoring reasoning", "verdict": "CORRECT" | "PARTIAL" | "WRONG" | "UNDECIDABLE"}
+  judge_user: |
+    [Question]: {question}
+    [Question Time]: {question_time}
+    [Gold Answer]: {gold_answer}
+    [Rubric]:
+    {rubric}
+    [Predicted Answer]: {predicted_answer}
+  task_judge_prompts:
+    event_ordering: |
+      You are evaluating an event-ordering answer on BEAM. Judge BOTH semantic event coverage and relative ordering against the rubric.
+      - Verdict CORRECT (1.0): All required events are present and their relative order is fully correct.
+      - Verdict PARTIAL (0.5): Meaningful partial correctness, but omits an event or contains local ordering errors.
+      - Verdict WRONG (0.0): Fundamentally incorrect or provides no meaningful ordered reconstruction.
+      - Verdict UNDECIDABLE (0.0): Critical reference context missing.
+
+      Return ONLY valid JSON matching the schema:
+      {"reason": "detailed ordering and coverage analysis", "verdict": "CORRECT" | "PARTIAL" | "WRONG" | "UNDECIDABLE"}

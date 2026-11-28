@@ -12,6 +12,7 @@ import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from memory_benchmark.storage import (
     ExperimentPaths,
     atomic_write_json,
     atomic_write_jsonl,
+    file_sha256,
     read_jsonl,
 )
 
@@ -63,8 +65,10 @@ def run_artifact_evaluation(
     evaluator: AnswerEvaluator,
     expected_benchmark: str | None = None,
     max_workers: int = 1,
+    *,
+    protocol_snapshot: dict[str, Any] | None = None,
 ) -> EvaluationRunSummary:
-    """基于标准 Artifacts 运行单个 AnswerEvaluator 并输出得分与分类汇总。"""
+    """基于标准 Artifacts 运行单个 AnswerEvaluator，计算得分并更新评估 Stage 配置快照。"""
 
     paths = ExperimentPaths.create(run_dir)
     manifest = _read_json_object(paths.manifest_path, payload_name="manifest")
@@ -247,6 +251,17 @@ def run_artifact_evaluation(
         provisional=bool(stats["provisional"]),
     )
     summary_dict = summary.to_dict()
+    prediction_sha256 = file_sha256(paths.method_predictions_path)
+    eval_protocol = _resolve_evaluation_protocol(
+        evaluator=evaluator,
+        metric_name=resolved_metric_name,
+        protocol_snapshot=protocol_snapshot,
+    )
+    evaluated_at = datetime.now(timezone.utc).isoformat()
+    summary_dict["evaluated_at"] = evaluated_at
+    summary_dict["prediction_file_sha256"] = prediction_sha256
+    summary_dict["evaluation_protocol"] = eval_protocol
+
     if categories:
         category_breakdown = _build_category_breakdown(score_records, categories)
         if category_breakdown:
@@ -258,7 +273,48 @@ def run_artifact_evaluation(
 
     atomic_write_jsonl(score_path, score_records)
     atomic_write_json(summary_path, summary_dict)
+
+    # 同步回写 manifest.json 评估 Stage 实际 Judge 配置，防止离线重评沿用预测阶段旧声明
+    stages = dict(manifest.get("stages") or {})
+    eval_stages = dict(stages.get("eval") or {})
+    eval_stages[resolved_metric_name] = {
+        "evaluated_at": evaluated_at,
+        "prediction_file_sha256": prediction_sha256,
+        "evaluation_protocol": eval_protocol,
+        "summary_path": str(summary_path.resolve()),
+        "provisional": bool(summary.provisional),
+    }
+    stages["eval"] = eval_stages
+    manifest["stages"] = stages
+    atomic_write_json(paths.manifest_path, manifest)
     return summary
+
+
+def _resolve_evaluation_protocol(
+    *,
+    evaluator: AnswerEvaluator,
+    metric_name: str,
+    protocol_snapshot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """提取实际执行评分阶段的 Evaluator / Judge 配置（脱敏）。"""
+    eval_proto: dict[str, Any] = {
+        "metric_name": metric_name,
+        "evaluator_class": type(evaluator).__name__,
+        "deterministic": True,
+    }
+    llm_props = getattr(evaluator, "llm_props", None)
+    prompt_props = getattr(evaluator, "prompt_props", None)
+    if llm_props is not None and prompt_props is not None:
+        eval_proto["deterministic"] = False
+        eval_proto["evaluator_mode"] = getattr(evaluator, "mode", "binary")
+        eval_proto["judge_llm"] = llm_props.semantic_dict()
+        eval_proto["judge_prompt_sha256"] = prompt_props.judge_prompt_sha256()
+        eval_proto["is_mock_judge"] = callable(getattr(evaluator, "completion_fn", None))
+    if protocol_snapshot:
+        for key in ("judge_llm", "judge_prompt_sha256", "prompts"):
+            if key in protocol_snapshot:
+                eval_proto[key] = protocol_snapshot[key]
+    return eval_proto
 
 
 def calculate_score_statistics(records: list[dict[str, Any]]) -> dict[str, Any]:

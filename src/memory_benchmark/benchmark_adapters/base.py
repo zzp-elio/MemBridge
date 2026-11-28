@@ -19,6 +19,7 @@ class BenchmarkAdapter(ABC):
     """所有 benchmark adapter 的基类。"""
 
     name: str
+    is_streaming: bool = False
 
     def __init__(self, project_root: str | Path):
         """初始化 adapter。
@@ -76,17 +77,23 @@ class BenchmarkAdapter(ABC):
             return json.load(handle)
 
     def load(self, limit: int | None = None) -> Dataset:
-        """读取、转换并校验 Dataset。
+        """读取、转换并校验完整原生 Dataset（保留无法映射六类的原生题）。
 
         输入:
             limit: 最多读取多少个 conversation；None 表示不限制。
 
         输出:
-            Dataset: 已通过通用校验和 adapter 自定义校验的数据集。
+            Dataset: 已通过通用校验和 adapter 自定义校验的原生数据集。
         """
 
         dataset = self.load_dataset(limit=limit)
-        retain_scored_cohort(dataset)
+        total_questions = sum(len(c.questions) for c in dataset.conversations)
+        mapped_questions = sum(
+            1 for c in dataset.conversations for q in c.questions if q.unified_capability is not None
+        )
+        dataset.metadata.setdefault("loaded_question_count", total_questions)
+        dataset.metadata["mapped_six_capability_question_count"] = mapped_questions
+        dataset.metadata["unmapped_question_count"] = total_questions - mapped_questions
         validate_dataset(dataset)
         for conversation in dataset.conversations:
             validate_no_private_keys(conversation.to_public_dict())
@@ -115,38 +122,6 @@ class BenchmarkAdapter(ABC):
         输出:
             None。子类发现 benchmark-specific 问题时应抛领域异常。
         """
-
-
-def retain_scored_cohort(dataset: Dataset) -> int:
-    """去掉没有统一评测类型的题，并丢掉因此变空的 conversation。
-
-    输入:
-        dataset: adapter 刚转换出的数据集。没有 capability 的题不进入评测分母。
-
-    输出:
-        int: 被去掉的题目数。
-    """
-
-    kept_conversations = []
-    dropped_questions = 0
-    for conversation in dataset.conversations:
-        kept_questions = []
-        for question in conversation.questions:
-            if question.unified_capability is None:
-                conversation.gold_answers.pop(question.question_id, None)
-                dropped_questions += 1
-                continue
-            kept_questions.append(question)
-        conversation.questions = kept_questions
-        if kept_questions:
-            kept_conversations.append(conversation)
-    dataset.conversations = kept_conversations
-    scored_question_count = sum(len(conversation.questions) for conversation in kept_conversations)
-    dataset.metadata["excluded_unmapped_question_count"] = dropped_questions
-    dataset.metadata["scored_question_count"] = scored_question_count
-    if "loaded_question_count" in dataset.metadata:
-        dataset.metadata["loaded_question_count"] = scored_question_count
-    return dropped_questions
 
 
 def reached_limit(count: int, limit: int | None) -> bool:

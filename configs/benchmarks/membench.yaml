@@ -1,0 +1,24 @@
+# MemBench Benchmark Profile
+# 来源说明见 docs/research/benchmark-protocols.md §4（对齐 Membench-main/benchmark/MembenchAgent.py 与 Membenenv.py）。
+variant: "0_10k"
+streaming: false
+metrics:
+  - exact_match
+
+llm:
+  answer:
+    temperature: 0.0
+    max_tokens: 1024
+
+prompts:
+  answer_system: |
+    Please answer the question based on past memories of your conversation with the user. Select only the option letter (A, B, C, or D).
+  answer_user: |
+    Past memory: {memory_context}
+    Question: (current time is {question_time}) {question}
+    Choices:
+    {options_text}
+    Please output the correct option for the question, only one corresponding letter, without any other messages.
+    Example: D
+
+    Selected Option Letter (A/B/C/D):

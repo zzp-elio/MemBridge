@@ -35,7 +35,6 @@ class Turn:
     turn_id: str
     speaker: str
     content: str
-    normalized_role: str | None = None
     turn_time: str | None = None
     images: list[ImageRef] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)

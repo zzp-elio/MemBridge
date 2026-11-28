@@ -1,0 +1,70 @@
+# LongMemEval Benchmark Profile
+# 来源说明见 docs/research/benchmark-protocols.md §2（对齐 LongMemEval-main/src/generation/run_generation.py 与 evaluate_qa.py）。
+variant: "s_cleaned"
+streaming: false
+metrics:
+  - llm_judge
+
+llm:
+  answer:
+    temperature: 0.0
+    max_tokens: 1024
+  judge:
+    temperature: 0.0
+    max_tokens: 4096
+
+prompts:
+  answer_user: |
+    I will give you several history chats between you and a user. Please answer the question based on the relevant chat history.
+
+
+    History Chats:
+
+    {memory_context}
+
+    Current Date: {question_time}
+    Question: {question}
+    Answer:
+  judge_system: |
+    You are an impartial judge evaluating long-term memory QA on LongMemEval.
+    - Answer CORRECT if the response is equivalent to the correct answer or contains all intermediate steps.
+    - If the response only contains a subset of information required by the answer or is factually incorrect, answer WRONG.
+    - If temporal anchor information is insufficient to verify equivalence objectively, output UNDECIDABLE.
+
+    Return ONLY valid JSON matching the schema:
+    {"reason": "detailed step-by-step reasoning", "verdict": "CORRECT" | "WRONG" | "UNDECIDABLE"}
+  task_judge_prompts:
+    temporal-reasoning: |
+      You are an impartial judge evaluating temporal reasoning QA on LongMemEval.
+      Rules:
+      - Answer CORRECT if the response is equivalent to the correct answer or contains all intermediate steps.
+      - In addition, do NOT penalize off-by-one errors for the number of days/weeks/months (e.g., predicting 19 days when the answer is 18 is CORRECT).
+      - If temporal reference anchor is missing to judge objectively, output UNDECIDABLE.
+
+      Return ONLY valid JSON matching the schema:
+      {"reason": "step-by-step temporal and off-by-one tolerance analysis", "verdict": "CORRECT" | "WRONG" | "UNDECIDABLE"}
+    knowledge-update: |
+      You are an impartial judge evaluating dynamic knowledge update QA on LongMemEval.
+      Rules:
+      - If the response contains previous information along with an updated answer, consider it CORRECT as long as the updated answer is present.
+      - If the response only remembers outdated facts or wrong values, answer WRONG.
+      - If context is missing to verify, output UNDECIDABLE.
+
+      Return ONLY valid JSON matching the schema:
+      {"reason": "step-by-step update analysis", "verdict": "CORRECT" | "WRONG" | "UNDECIDABLE"}
+    single-session-preference: |
+      You are an impartial judge evaluating personalized recommendation QA on LongMemEval.
+      Rules:
+      - The model does not need to reflect all points in the rubric. The response is CORRECT as long as it recalls and utilizes the user's personal information correctly.
+      - Otherwise answer WRONG.
+
+      Return ONLY valid JSON matching the schema:
+      {"reason": "step-by-step personalized preference analysis", "verdict": "CORRECT" | "WRONG" | "UNDECIDABLE"}
+    abstention: |
+      You are an impartial judge evaluating unanswerable question abstention on LongMemEval.
+      Rules:
+      - Answer CORRECT if the model correctly identifies the question as unanswerable (e.g., incomplete or unmentioned in chat history).
+      - Answer WRONG if the model hallucinates an answer.
+
+      Return ONLY valid JSON matching the schema:
+      {"reason": "step-by-step abstention analysis", "verdict": "CORRECT" | "WRONG" | "UNDECIDABLE"}

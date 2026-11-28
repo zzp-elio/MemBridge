@@ -17,6 +17,7 @@ from memory_benchmark.core import (
     AnswerPromptResult,
     AnswerResult,
     ConfigurationError,
+    ContextLengthExceededError,
     LLMProperties,
     PromptMessage,
     PromptProperties,
@@ -157,6 +158,15 @@ class OpenAICompatibleAnswerLLMClient:
         *,
         messages: list[PromptMessage],
     ) -> AnswerLLMResponse:
+        if self.settings.max_context_tokens is not None and self.settings.max_context_tokens > 0:
+            prompt_tokens = _count_message_tokens(messages)
+            if prompt_tokens > self.settings.max_context_tokens:
+                raise ContextLengthExceededError(
+                    f"Answer prompt ({prompt_tokens} tokens) exceeds configured "
+                    f"max_context_tokens ({self.settings.max_context_tokens}); "
+                    "silent truncation is disabled."
+                )
+
         kwargs: dict[str, Any] = {
             "model": self.settings.model,
             "messages": [m.to_dict() for m in messages],
@@ -165,7 +175,13 @@ class OpenAICompatibleAnswerLLMClient:
         if self.settings.max_tokens and self.settings.max_tokens > 0:
             kwargs["max_tokens"] = self.settings.max_tokens
 
-        response = self._client.chat.completions.create(**kwargs)
+        try:
+            response = self._client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if "context_length_exceeded" in err_lower or "maximum context length" in err_lower:
+                raise ContextLengthExceededError(f"Model context limit exceeded: {exc}") from exc
+            raise
         content = response.choices[0].message.content
         return AnswerLLMResponse(
             text="" if content is None else str(content),
@@ -177,6 +193,17 @@ class OpenAICompatibleAnswerLLMClient:
         return self.complete_messages_with_metadata(
             messages=[PromptMessage(role="user", content=prompt)]
         ).text
+
+
+def _count_message_tokens(messages: list[PromptMessage]) -> int:
+    text = "\n".join(m.content for m in messages)
+    try:
+        import tiktoken
+
+        enc = tiktoken.get_encoding("cl100k_base")
+        return len(enc.encode(text)) + len(messages) * 4
+    except Exception:
+        return len(text.split())
 
 
 class FakeAnswerLLMClient:

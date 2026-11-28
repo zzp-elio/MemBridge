@@ -1,0 +1,45 @@
+# ============================================================================
+# MemBridge 固定融合评测套件定义 (configs/suite.yaml)
+# ============================================================================
+# 融合评测从 5 个 Benchmark 的独立评测逐题分数中筛选出映射到 6 类能力的题目，
+# 按 0..1 归一化分值执行逐题等权平均 (micro average)，而非数据集均分。
+
+suite_name: membridge_6cap_v1
+protocol_version: "1.0"
+score_scale: "0..1"
+aggregation: micro_average
+
+capabilities:
+  - fact_recall
+  - multi_hop
+  - temporal
+  - memory_update
+  - abstention
+  - preference
+
+benchmarks:
+  locomo:
+    variant: locomo10
+    streaming: false
+    primary_metric: llm_judge
+    scope_note: "Retains categories 1-4 (1,540 QA); category 5 adversarial without gold answer excluded; fusion maps categories 1, 2, 4 (1,444 QA) and excludes category 3 open-domain (96 QA)."
+  longmemeval:
+    variant: s_cleaned
+    streaming: false
+    primary_metric: llm_judge
+    scope_note: "Retains all 500 QA in longmemeval_s_cleaned (including 30 _abs abstention questions); all map to the 6 capabilities."
+  beam:
+    variant: "100k"
+    streaming: false
+    primary_metric: llm_judge
+    scope_note: "Retains all 10 native probing abilities in 100K (400 QA; rubric 3-tier scoring 0/0.5/1.0); fusion maps 7 abilities (280 QA) and excludes contradiction_resolution, instruction_following, summarization."
+  membench:
+    variant: 0_10k
+    streaming: false
+    primary_metric: exact_match
+    scope_note: "Retains all 11 native question_types in 0_10k (3,400 MCQ, ExactMatch 0/1); fusion maps 7 factual/update/simple types (1,600 QA) and excludes highlevel, highlevel_rec, noisy, post_processing."
+  halumem:
+    variant: medium
+    streaming: true
+    primary_metric: llm_judge
+    scope_note: "QA-only interleaved streaming protocol on HaluMem-Medium (3,467 QA); upstream extraction/updating/conflict sub-tasks are not claimed; fusion maps 4 factual/update/abstention types and excludes Memory Conflict and Generalization & Application."

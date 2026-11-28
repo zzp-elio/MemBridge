@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from memory_benchmark.core.exceptions import ConfigurationError
+from memory_benchmark.fixtures import smoke_fixtures_root
 
 from .base import BenchmarkAdapter
 from .beam import BeamAdapter
@@ -55,4 +56,5 @@ __all__ = [
     "SUPPORTED_BENCHMARKS",
     "get_adapter",
     "list_benchmarks",
+    "smoke_fixtures_root",
 ]

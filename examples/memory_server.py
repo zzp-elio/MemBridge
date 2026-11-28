@@ -1,7 +1,8 @@
 """MemBridge 最小记忆服务参考实现 (Minimal Memory Server Example)。
 
-本脚本仅使用 Python 标准库（无需安装 FastAPI 或 Flask），完整实现 MemBridge 的
-标准 C/S 接口协议（POST /ingest 与 POST /retrieve），可作为自研记忆系统的起步模板。
+注意：本脚本仅用于验证 MemBridge 标准 C/S HTTP 协议（POST /ingest 与 POST /retrieve）
+的连通性、隔离空间与幂等行为。内部仅按 `isolation_key` 做全量历史字符串拼接，
+**不代表真实记忆提取、压缩或向量检索算法**。
 
 启动方式：
     python examples/memory_server.py [--port 8000]
@@ -18,37 +19,47 @@ from typing import Any
 
 
 class InMemoryStore:
-    """基于内存字典的多会话隔离存储，线程安全。"""
+    """基于内存字典的多会话隔离存储（线程安全，按 `(isolation_key, session_id)` 幂等）。"""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.turns_by_key: dict[str, list[str]] = {}
-        self.seen_idempotency_keys: set[str] = set()
+        self.seen_sessions: set[tuple[str, str]] = set()
 
-    def ingest(self, isolation_key: str, turns: list[dict[str, Any]], idempotency_key: str | None) -> float:
+    def ingest(
+        self,
+        isolation_key: str,
+        session_id: str,
+        turns: list[dict[str, Any]],
+    ) -> tuple[float, bool]:
         start = time.perf_counter()
+        dedupe_key = (isolation_key, session_id)
         with self.lock:
-            if idempotency_key and idempotency_key in self.seen_idempotency_keys:
-                return (time.perf_counter() - start) * 1000.0
+            if dedupe_key in self.seen_sessions:
+                return (time.perf_counter() - start) * 1000.0, True
             bucket = self.turns_by_key.setdefault(isolation_key, [])
             for turn in turns:
-                speaker = turn.get("speaker") or "speaker"
-                content = turn.get("content") or ""
+                speaker = str(turn.get("speaker") or "speaker")
+                content = str(turn.get("content") or "")
                 bucket.append(f"{speaker}: {content}")
-            if idempotency_key:
-                self.seen_idempotency_keys.add(idempotency_key)
-        return (time.perf_counter() - start) * 1000.0
+            self.seen_sessions.add(dedupe_key)
+        return (time.perf_counter() - start) * 1000.0, False
 
     def retrieve(self, isolation_key: str, query: str) -> tuple[str, float]:
+        del query  # 参考实现直接拼接全部已写入轮次，不做检索筛选
         start = time.perf_counter()
         with self.lock:
             stored = list(self.turns_by_key.get(isolation_key, []))
-        # 参考实现采用朴素全部拼接；真实系统可在此接入向量检索、知识图谱或 LLM 提炼
         context = "\n".join(stored)
         return context, (time.perf_counter() - start) * 1000.0
 
 
 STORE = InMemoryStore()
+
+
+class ReferenceMemoryHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 class MemoryServerHandler(BaseHTTPRequestHandler):
@@ -77,34 +88,66 @@ class MemoryServerHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"code": 400, "message": "Invalid JSON body", "data": None})
             return
 
-        if self.path == "/ingest":
-            isolation_key = payload.get("isolation_key", "default")
-            session = payload.get("session", {})
-            turns = session.get("turns", [])
-            idempotency_key = self.headers.get("Idempotency-Key") or payload.get("idempotency_key")
+        if not isinstance(payload, dict):
+            self._send_json(400, {"code": 400, "message": "JSON body must be an object", "data": None})
+            return
 
-            latency_ms = STORE.ingest(isolation_key, turns, idempotency_key)
-            print(f"[POST /ingest] key={isolation_key} turns={len(turns)} ({latency_ms:.2f}ms)")
-            self._send_json(200, {
-                "code": 200,
-                "message": "ok",
-                "data": None,
-                "latency_ms": round(latency_ms, 3),
-            })
+        if self.path == "/ingest":
+            isolation_key = payload.get("isolation_key")
+            session = payload.get("session")
+            if not isinstance(isolation_key, str) or not isolation_key.strip():
+                self._send_json(400, {"code": 400, "message": "isolation_key is required", "data": None})
+                return
+            if not isinstance(session, dict):
+                self._send_json(400, {"code": 400, "message": "session object is required", "data": None})
+                return
+            session_id = session.get("session_id")
+            turns = session.get("turns")
+            if not isinstance(session_id, str) or not session_id.strip() or not isinstance(turns, list):
+                self._send_json(
+                    400,
+                    {"code": 400, "message": "session.session_id and session.turns are required", "data": None},
+                )
+                return
+
+            latency_ms, duplicate = STORE.ingest(isolation_key.strip(), session_id.strip(), turns)
+            print(
+                f"[POST /ingest] key={isolation_key} session={session_id} "
+                f"turns={len(turns)} duplicate={duplicate} ({latency_ms:.2f}ms)"
+            )
+            self._send_json(
+                200,
+                {
+                    "code": 200,
+                    "message": "duplicate ingest ignored" if duplicate else "ok",
+                    "data": None,
+                    "latency_ms": round(latency_ms, 3),
+                },
+            )
 
         elif self.path == "/retrieve":
-            isolation_key = payload.get("isolation_key", "default")
-            query = payload.get("query", "")
-            context, latency_ms = STORE.retrieve(isolation_key, query)
+            isolation_key = payload.get("isolation_key")
+            query = payload.get("query")
+            if not isinstance(isolation_key, str) or not isolation_key.strip():
+                self._send_json(400, {"code": 400, "message": "isolation_key is required", "data": None})
+                return
+            if not isinstance(query, str) or not query.strip():
+                self._send_json(400, {"code": 400, "message": "query is required", "data": None})
+                return
+
+            context, latency_ms = STORE.retrieve(isolation_key.strip(), query.strip())
             print(f"[POST /retrieve] key={isolation_key} query={query[:30]!r} ({latency_ms:.2f}ms)")
-            self._send_json(200, {
-                "code": 200,
-                "message": "ok",
-                "data": {
-                    "formatted_memory": context,
+            self._send_json(
+                200,
+                {
+                    "code": 200,
+                    "message": "ok",
+                    "data": {
+                        "formatted_memory": context,
+                    },
+                    "latency_ms": round(latency_ms, 3),
                 },
-                "latency_ms": round(latency_ms, 3),
-            })
+            )
         else:
             self._send_json(404, {"code": 404, "message": f"Unknown endpoint {self.path}", "data": None})
 
@@ -114,12 +157,13 @@ class MemoryServerHandler(BaseHTTPRequestHandler):
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
-    server = ThreadingHTTPServer((host, port), MemoryServerHandler)
-    print("=" * 65)
-    print(f"🚀 MemBridge 参考记忆服务已启动: http://{host}:{port}")
-    print("   支持接口: POST /ingest, POST /retrieve, GET /health")
-    print("   按 Ctrl+C 可随时停止服务")
-    print("=" * 65)
+    server = ReferenceMemoryHTTPServer((host, port), MemoryServerHandler)
+    print("=" * 72)
+    print(f"MemBridge 参考记忆服务已启动: http://{host}:{port}")
+    print("  说明: 仅做内存全量拼接（非真实记忆算法），用于验证 C/S 协议与幂等")
+    print("  接口: POST /ingest, POST /retrieve, GET /health")
+    print("  按 Ctrl+C 可随时停止服务")
+    print("=" * 72)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -129,7 +173,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="MemBridge Minimal Memory Server")
+    parser = argparse.ArgumentParser(description="MemBridge Minimal Reference Memory Server")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址 (默认 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="监听端口 (默认 8000)")
     args = parser.parse_args()

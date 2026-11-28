@@ -6,11 +6,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, TextIO
+
+
+def file_sha256(path: str | Path) -> str:
+    """计算目标文件的 SHA-256 十六进制摘要，用于产物签名与防陈旧复用校验。"""
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def atomic_write_json(path: str | Path, payload: Any) -> None:

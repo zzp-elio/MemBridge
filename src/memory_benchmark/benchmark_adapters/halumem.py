@@ -40,6 +40,7 @@ class HaluMemAdapter(BenchmarkAdapter):
     """HaluMem user 级连续会话数据 adapter。"""
 
     name = "halumem"
+    is_streaming = True
 
     def __init__(
         self,
@@ -117,6 +118,8 @@ class HaluMemAdapter(BenchmarkAdapter):
                 "source_paths": [self.source_relative_path.as_posix()],
                 "variant": self.variant,
                 "source_format": "halumem_jsonl",
+                "streaming": True,
+                "task": "question_answering",
                 "total_raw_users": total_raw_users,
                 "source_fully_scanned": source_fully_scanned,
                 "loaded_conversation_count": len(conversations),
@@ -259,7 +262,6 @@ def _turn_from_raw(
     return Turn(
         turn_id=f"{session_id}:t{turn_index}",
         speaker=role,
-        normalized_role=role,
         content=content,
         turn_time=parse_halumem_timestamp(turn_raw.get("timestamp")),
         metadata={"dialogue_turn": turn_raw.get("dialogue_turn")},
@@ -306,6 +308,7 @@ def _questions_from_raw(
             answer=answer_text,
             metadata={
                 "answer": answer_text,
+                "key_memory_points": "\n".join(evidence_memory_contents),
                 "raw_evidence": copy.deepcopy(raw_evidence),
                 "difficulty": _optional_text(question_raw.get("difficulty")),
                 "question_type": _optional_text(question_raw.get("question_type")),

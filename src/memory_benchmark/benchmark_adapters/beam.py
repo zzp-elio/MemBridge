@@ -350,7 +350,6 @@ def _session_from_turns(
             Turn(
                 turn_id=f"{session_id}:t{turn_index}",
                 speaker=role,
-                normalized_role=role,
                 content=content,
                 turn_time=turn_time,
                 metadata={

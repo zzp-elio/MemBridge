@@ -15,9 +15,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from memory_benchmark.core import (
@@ -26,6 +30,7 @@ from memory_benchmark.core import (
     ConfigurationError,
     Conversation,
     Dataset,
+    DatasetValidationError,
     IngestRequest,
     MemoryProvider,
     PromptMessage,
@@ -33,12 +38,15 @@ from memory_benchmark.core import (
     RetrievePayload,
     RetrieveRequest,
 )
-from memory_benchmark.readers.answer import FrameworkAnswerReader
+from memory_benchmark.readers.answer import FakeAnswerLLMClient, FrameworkAnswerReader
 from memory_benchmark.storage import (
     ExperimentPaths,
+    JsonlWriter,
     RunContext,
     atomic_write_json,
     atomic_write_jsonl,
+    file_sha256,
+    read_jsonl,
 )
 from memory_benchmark.utils.run_logger import RunLogger
 
@@ -69,7 +77,6 @@ class PredictionRunPolicy:
     conversation_ids: tuple[str, ...] | None = None
     question_limit_per_conversation: int | None = None
     max_new_conversations: int | None = None
-    top_k: int = 10
     skip_ingest: bool = False
     skip_retrieval: bool = False
     isolation_prefix: str | None = None
@@ -127,9 +134,6 @@ class _ConversationExecutionResult:
     status_entry: dict[str, Any]
 
 
-_RETRIEVE_METADATA_BLOCKLIST = frozenset({"choices", "options"})
-
-
 def _execute_single_conversation(
     *,
     index: int,
@@ -142,11 +146,9 @@ def _execute_single_conversation(
         Callable[[Question, RetrievePayload], AnswerPromptResult] | None
     ),
     prediction_transform: Callable[[AnswerResult], AnswerResult] | None,
-    top_k: int,
     skip_ingest: bool = False,
     skip_retrieval: bool = False,
     isolation_prefix: str | None = None,
-    dataset_was_truncated: bool = False,
     logger: RunLogger,
 ) -> _ConversationExecutionResult:
     conv_id = conversation.conversation_id
@@ -162,12 +164,16 @@ def _execute_single_conversation(
         ctx_tokens_list: list[int] = []
         token_methods: list[str] = []
 
-        # 整理 questions：按 after_session_id 分组
+        # 整理 questions：按 after_session_id 分组，严格拒绝未知 session 引用
         session_questions: dict[str, list[Question]] = {}
         trailing_questions: list[Question] = []
         valid_session_ids = {s.session_id for s in conversation.sessions}
         for q in questions:
-            if q.after_session_id and q.after_session_id in valid_session_ids:
+            if q.after_session_id is not None:
+                if not q.after_session_id.strip() or q.after_session_id not in valid_session_ids:
+                    raise DatasetValidationError(
+                        f"{q.question_id}: unknown after_session_id '{q.after_session_id}'"
+                    )
                 session_questions.setdefault(q.after_session_id, []).append(q)
             else:
                 trailing_questions.append(q)
@@ -190,7 +196,6 @@ def _execute_single_conversation(
                     answer_reader=answer_reader,
                     unified_prompt_builder=unified_prompt_builder,
                     prediction_transform=prediction_transform,
-                    top_k=top_k,
                 )
                 pred_records.append(pred_record)
                 prompt_records.append(prompt_record)
@@ -199,15 +204,11 @@ def _execute_single_conversation(
                 ctx_tokens_list.append(ctx_tokens)
                 token_methods.append(token_method)
 
-        num_sessions = len(conversation.sessions)
         if not skip_ingest:
-            for s_idx, session in enumerate(conversation.sessions):
-                is_last_session = (s_idx == num_sessions - 1) and not dataset_was_truncated
+            for session in conversation.sessions:
                 request = IngestRequest(
                     isolation_key=isolation_key,
                     session=session,
-                    metadata={"is_last_session": is_last_session},
-                    idempotency_key=f"{isolation_key}:{session.session_id}",
                 )
                 start = time.perf_counter()
                 result = provider.ingest(request)
@@ -257,6 +258,85 @@ def _execute_single_conversation(
         raise
 
 
+def compute_question_set_sha256(
+    conversations: list[Conversation],
+    selected_questions: dict[str, list[Question]],
+) -> str:
+    """计算目标题目集合的身份指纹，用于静态复用核验与融合范围一致性校验。"""
+    items: list[dict[str, Any]] = []
+    for conv in conversations:
+        for q in selected_questions[conv.conversation_id]:
+            cap = q.capability.value if hasattr(q.capability, "value") else q.capability
+            items.append(
+                {
+                    "conversation_id": conv.conversation_id,
+                    "question_id": q.question_id,
+                    "category": q.category,
+                    "capability": cap,
+                    "after_session_id": q.after_session_id,
+                    "text": q.text,
+                    "question_time": q.question_time,
+                }
+            )
+    encoded = json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _verify_prior_ingest_for_query(
+    *,
+    paths: ExperimentPaths,
+    dataset_name: str,
+    benchmark_variant: str,
+    question_set_sha256: str,
+    conversations: list[Conversation],
+) -> dict[str, Any]:
+    """静态 query 复用已有 ingest 空间前的本地产物一致性校验。
+
+    注意：本检查可保证 ingest 已完成且数据集、variant、题目集合一致；无法独立证明远程服务内部状态。
+    """
+    if not paths.manifest_path.is_file():
+        raise ConfigurationError(
+            f"query cannot reuse '{paths.run_dir}': prior ingest manifest.json not found. Run 'ingest' first."
+        )
+    if not paths.conversation_status_path.is_file():
+        raise ConfigurationError(
+            f"query cannot reuse '{paths.run_dir}': conversation_status.json not found. Run 'ingest' first."
+        )
+
+    prior_manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+    if prior_manifest.get("benchmark_name") != dataset_name:
+        raise ConfigurationError(
+            f"query ingest mismatch: manifest benchmark is '{prior_manifest.get('benchmark_name')}', expected '{dataset_name}'"
+        )
+    if prior_manifest.get("benchmark_variant") != benchmark_variant:
+        raise ConfigurationError(
+            f"query ingest mismatch: manifest variant is '{prior_manifest.get('benchmark_variant')}', expected '{benchmark_variant}'"
+        )
+    prior_q_sha = prior_manifest.get("question_set_sha256")
+    if prior_q_sha and prior_q_sha != question_set_sha256:
+        raise ConfigurationError(
+            "query ingest mismatch: dataset question set differs from prior ingest run"
+        )
+
+    ingest_stage = (prior_manifest.get("stages") or {}).get("ingest")
+    if isinstance(ingest_stage, dict) and ingest_stage.get("status") != "completed":
+        raise ConfigurationError(
+            f"query cannot reuse '{paths.run_dir}': prior ingest stage status is '{ingest_stage.get('status')}'"
+        )
+
+    status_map = json.loads(paths.conversation_status_path.read_text(encoding="utf-8"))
+    incomplete = [
+        conv.conversation_id
+        for conv in conversations
+        if (status_map.get(conv.conversation_id) or {}).get("status") != "completed"
+    ]
+    if incomplete:
+        raise ConfigurationError(
+            f"query cannot reuse '{paths.run_dir}': conversations not completed during ingest: {', '.join(incomplete[:5])}"
+        )
+    return prior_manifest
+
+
 def run_predictions(
     dataset: Dataset,
     provider: MemoryProvider,
@@ -268,144 +348,247 @@ def run_predictions(
         Callable[[Question, RetrievePayload], AnswerPromptResult] | None
     ) = None,
     prediction_transform: Callable[[AnswerResult], AnswerResult] | None = None,
-    top_k: int = 10,
     benchmark_variant: str = "default",
     manifest_extra: dict[str, Any] | None = None,
+    protocol_snapshot: dict[str, Any] | None = None,
+    shared_baseline: dict[str, Any] | None = None,
+    memory_server_meta: dict[str, Any] | None = None,
+    is_smoke: bool = False,
+    run_mode: str | None = None,
 ) -> PredictionRunSummary:
-    """执行 `Ingest(Session) -> Retrieve -> Answer` 全流程并落盘标准 Artifacts。"""
+    """执行 `Ingest(Session) -> Retrieve -> Answer` 全流程，按 Conversation 完成即时落盘。"""
 
     active_policy = policy or PredictionRunPolicy()
     selected_conversations = _select_conversations(dataset, active_policy)
     selected_questions = _select_questions(selected_conversations, active_policy)
 
+    is_streaming = bool(dataset.metadata.get("streaming")) or any(
+        q.after_session_id is not None
+        for qs in selected_questions.values()
+        for q in qs
+    )
+    if is_streaming and (active_policy.skip_ingest or active_policy.skip_retrieval):
+        raise ConfigurationError(
+            "Streaming benchmark with after_session_id does not support split ingest/query stages; "
+            "use interleaved 'run' or offline evaluation."
+        )
+
     paths = ExperimentPaths.create(run_context.run_dir)
+    question_set_sha256 = compute_question_set_sha256(selected_conversations, selected_questions)
+
+    prior_manifest: dict[str, Any] | None = None
+    if active_policy.skip_ingest:
+        prior_manifest = _verify_prior_ingest_for_query(
+            paths=paths,
+            dataset_name=dataset.dataset_name,
+            benchmark_variant=benchmark_variant,
+            question_set_sha256=question_set_sha256,
+            conversations=selected_conversations,
+        )
+
     _write_question_artifacts(
         paths=paths,
         conversations=selected_conversations,
         selected_questions=selected_questions,
     )
+
+    is_mock_client = bool(
+        answer_reader is not None and isinstance(answer_reader.client, FakeAnswerLLMClient)
+    )
+    is_mock = bool(
+        run_context.method_name == "mock"
+        or getattr(provider, "method_name", "") == "mock"
+        or is_mock_client
+        or (manifest_extra or {}).get("is_mock", False)
+    )
+    resolved_mode = run_mode or (
+        "smoke"
+        if is_smoke
+        else (
+            "ingest"
+            if active_policy.skip_retrieval
+            else ("query" if active_policy.skip_ingest else "run")
+        )
+    )
+
     manifest = _build_manifest(
         run_context=run_context,
-        dataset_name=dataset.dataset_name,
+        dataset=dataset,
         benchmark_variant=benchmark_variant,
         policy=active_policy,
+        question_set_sha256=question_set_sha256,
+        expected_conversations=len(selected_conversations),
+        expected_questions=sum(len(qs) for qs in selected_questions.values()),
+        is_streaming=is_streaming,
+        is_smoke=is_smoke,
+        is_mock=is_mock,
+        run_mode=resolved_mode,
         manifest_extra=manifest_extra,
+        protocol_snapshot=protocol_snapshot,
+        shared_baseline=shared_baseline,
+        memory_server_meta=memory_server_meta,
+        provider=provider,
+        prior_manifest=prior_manifest,
     )
     atomic_write_json(paths.manifest_path, manifest)
 
-    prediction_records: list[dict[str, Any]] = []
-    answer_prompt_records: list[dict[str, Any]] = []
-    conversation_status: dict[str, dict[str, Any]] = {}
-    completed_conversations = 0
-    failed_conversations = 0
+    conversation_status: dict[str, dict[str, Any]] = {
+        conv.conversation_id: {"status": "pending"} for conv in selected_conversations
+    }
+    atomic_write_json(paths.conversation_status_path, conversation_status)
 
-    session_ingest_latencies_ms: list[float] = []
-    server_ingest_latencies_ms: list[float] = []
-    question_retrieve_latencies_ms: list[float] = []
-    server_retrieve_latencies_ms: list[float] = []
-    question_context_tokens: list[int] = []
+    skip_ingest = active_policy.skip_ingest
+    skip_retrieval = active_policy.skip_retrieval
+    isolation_prefix = active_policy.isolation_prefix
+
+    if not skip_retrieval:
+        atomic_write_jsonl(paths.method_predictions_path, ())
+        atomic_write_jsonl(paths.answer_prompts_path, ())
+    pred_writer = JsonlWriter(paths.method_predictions_path) if not skip_retrieval else None
+    prompt_writer = JsonlWriter(paths.answer_prompts_path) if not skip_retrieval else None
 
     logger = RunLogger(paths.logs_dir)
     indexed_conversations = list(enumerate(selected_conversations))
     conv_results: list[_ConversationExecutionResult] = []
     first_error: Exception | None = None
+    completed_conversations = 0
+    failed_conversations = 0
 
-    effective_top_k = active_policy.top_k if active_policy and active_policy.top_k != 10 else top_k
-    skip_ingest = active_policy.skip_ingest if active_policy else False
-    skip_retrieval = active_policy.skip_retrieval if active_policy else False
-    isolation_prefix = active_policy.isolation_prefix if active_policy else None
-
-    if active_policy.max_workers > 1 and len(indexed_conversations) > 1:
-        with ThreadPoolExecutor(max_workers=active_policy.max_workers) as executor:
-            future_to_idx = {
-                executor.submit(
-                    _execute_single_conversation,
-                    index=idx,
-                    conversation=conv,
-                    questions=selected_questions[conv.conversation_id],
-                    run_id=run_context.run_id,
-                    provider=provider,
-                    answer_reader=answer_reader,
-                    unified_prompt_builder=unified_prompt_builder,
-                    prediction_transform=prediction_transform,
-                    top_k=effective_top_k,
-                    skip_ingest=skip_ingest,
-                    skip_retrieval=skip_retrieval,
-                    isolation_prefix=isolation_prefix,
-                    dataset_was_truncated=active_policy.dataset_was_truncated,
-                    logger=logger,
-                ): idx
-                for idx, conv in indexed_conversations
-            }
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                conv = next(item for item in indexed_conversations if item[0] == idx)[1]
-                conv_id = conv.conversation_id
-                try:
-                    result = future.result()
-                    conv_results.append(result)
-                except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
-                    failed_conversations += 1
-                    conversation_status[conv_id] = {
-                        "status": "failed",
-                        "error": str(exc),
-                    }
-                    logger.log_event(
-                        "conversation_failed",
-                        {"conversation_id": conv_id, "error": str(exc)},
-                    )
-    else:
-        for idx, conv in indexed_conversations:
-            conv_id = conv.conversation_id
-            try:
-                res = _execute_single_conversation(
-                    index=idx,
-                    conversation=conv,
-                    questions=selected_questions[conv.conversation_id],
-                    run_id=run_context.run_id,
-                    provider=provider,
-                    answer_reader=answer_reader,
-                    unified_prompt_builder=unified_prompt_builder,
-                    prediction_transform=prediction_transform,
-                    top_k=effective_top_k,
-                    skip_ingest=skip_ingest,
-                    skip_retrieval=skip_retrieval,
-                    isolation_prefix=isolation_prefix,
-                    dataset_was_truncated=active_policy.dataset_was_truncated,
-                    logger=logger,
-                )
-                conv_results.append(res)
-            except Exception as exc:
-                if first_error is None:
-                    first_error = exc
-                failed_conversations += 1
-                conversation_status[conv_id] = {
-                    "status": "failed",
-                    "error": str(exc),
-                }
-                logger.log_event(
-                    "conversation_failed",
-                    {"conversation_id": conv_id, "error": str(exc)},
-                )
-
-    conv_results.sort(key=lambda r: r.index)
-
-    for r in conv_results:
-        prediction_records.extend(r.prediction_records)
-        answer_prompt_records.extend(r.answer_prompt_records)
-        session_ingest_latencies_ms.extend(r.ingest_latencies_ms)
-        server_ingest_latencies_ms.extend(
-            value for value in r.server_ingest_latencies_ms if value is not None
+    def _run_one(idx: int, conv: Conversation) -> _ConversationExecutionResult:
+        return _execute_single_conversation(
+            index=idx,
+            conversation=conv,
+            questions=selected_questions[conv.conversation_id],
+            run_id=run_context.run_id,
+            provider=provider,
+            answer_reader=answer_reader,
+            unified_prompt_builder=unified_prompt_builder,
+            prediction_transform=prediction_transform,
+            skip_ingest=skip_ingest,
+            skip_retrieval=skip_retrieval,
+            isolation_prefix=isolation_prefix,
+            logger=logger,
         )
-        question_retrieve_latencies_ms.extend(r.retrieve_latencies_ms)
-        server_retrieve_latencies_ms.extend(
-            value for value in r.server_retrieve_latencies_ms if value is not None
-        )
-        question_context_tokens.extend(r.context_tokens)
-        conversation_status[r.conv_id] = r.status_entry
+
+    def _record_completed(res: _ConversationExecutionResult) -> None:
+        nonlocal completed_conversations
+        conv_results.append(res)
         completed_conversations += 1
+        # Conversation 完成即由主线程增量写入，防止长实验中断丢失已完成工作
+        if pred_writer is not None and prompt_writer is not None:
+            for rec in res.prediction_records:
+                pred_writer.append(rec)
+            for rec in res.answer_prompt_records:
+                prompt_writer.append(rec)
+        conversation_status[res.conv_id] = res.status_entry
+        atomic_write_json(paths.conversation_status_path, conversation_status)
+
+    def _record_failure(conv_id: str, exc: Exception) -> None:
+        nonlocal first_error, failed_conversations
+        if first_error is None:
+            first_error = exc
+        failed_conversations += 1
+        conversation_status[conv_id] = {
+            "status": "failed",
+            "error": str(exc),
+        }
+        atomic_write_json(paths.conversation_status_path, conversation_status)
+        logger.log_event(
+            "conversation_failed",
+            {"conversation_id": conv_id, "error": str(exc)},
+        )
+
+    loop_finished_normally = False
+    try:
+        if active_policy.max_workers > 1 and len(indexed_conversations) > 1:
+            with ThreadPoolExecutor(max_workers=active_policy.max_workers) as executor:
+                future_to_conv = {
+                    executor.submit(_run_one, idx, conv): conv
+                    for idx, conv in indexed_conversations
+                }
+                for future in as_completed(future_to_conv):
+                    conv = future_to_conv[future]
+                    try:
+                        _record_completed(future.result())
+                    except Exception as exc:
+                        _record_failure(conv.conversation_id, exc)
+        else:
+            for idx, conv in indexed_conversations:
+                try:
+                    _record_completed(_run_one(idx, conv))
+                except Exception as exc:
+                    _record_failure(conv.conversation_id, exc)
+        loop_finished_normally = True
+    finally:
+        # 无论正常结束还是中断，按原始数据集顺序做最终原子重写，保证对外顺序稳定
+        conv_results.sort(key=lambda r: r.index)
+        prediction_records: list[dict[str, Any]] = []
+        answer_prompt_records: list[dict[str, Any]] = []
+        session_ingest_latencies_ms: list[float] = []
+        server_ingest_latencies_ms: list[float | None] = []
+        question_retrieve_latencies_ms: list[float] = []
+        server_retrieve_latencies_ms: list[float | None] = []
+        question_context_tokens: list[int] = []
+
+        for r in conv_results:
+            prediction_records.extend(r.prediction_records)
+            answer_prompt_records.extend(r.answer_prompt_records)
+            session_ingest_latencies_ms.extend(r.ingest_latencies_ms)
+            server_ingest_latencies_ms.extend(
+                value for value in r.server_ingest_latencies_ms if value is not None
+            )
+            question_retrieve_latencies_ms.extend(r.retrieve_latencies_ms)
+            server_retrieve_latencies_ms.extend(
+                value for value in r.server_retrieve_latencies_ms if value is not None
+            )
+            question_context_tokens.extend(r.context_tokens)
+
+        atomic_write_jsonl(paths.method_predictions_path, prediction_records)
+        atomic_write_jsonl(paths.answer_prompts_path, answer_prompt_records)
+        atomic_write_json(paths.conversation_status_path, conversation_status)
+
+        if not loop_finished_normally:
+            final_status = "interrupted"
+        elif completed_conversations == 0 and failed_conversations > 0:
+            final_status = "failed"
+        elif failed_conversations > 0:
+            final_status = "completed_with_failures"
+        else:
+            final_status = "completed"
+
+        finished_at = datetime.now(timezone.utc).isoformat()
+        stages = dict(manifest.get("stages") or {})
+        if not skip_ingest:
+            stages["ingest"] = {
+                "status": "completed" if final_status == "completed" else final_status,
+                "completed_at": finished_at,
+                "completed_conversations": completed_conversations,
+                "failed_conversations": failed_conversations,
+                "question_set_sha256": question_set_sha256,
+                "note": "Local manifest records client-observed ingest completion; remote Memory Server state cannot be verified directly.",
+            }
+        if not skip_retrieval:
+            stage_key = "query" if skip_ingest else "answer"
+            stages[stage_key] = {
+                "status": final_status,
+                "completed_at": finished_at,
+                "completed_conversations": completed_conversations,
+                "failed_conversations": failed_conversations,
+                "completed_questions": len(prediction_records),
+                "answer_model": (protocol_snapshot or {}).get("answer_llm", {}).get("model")
+                or (manifest_extra or {}).get("answer_model")
+                or run_context.model_name,
+                "answer_prompt_sha256": (protocol_snapshot or {}).get("answer_prompt_sha256"),
+                "answer_llm": (protocol_snapshot or {}).get("answer_llm"),
+            }
+        manifest["status"] = final_status
+        manifest["finished_at"] = finished_at
+        manifest["completed_conversations"] = completed_conversations
+        manifest["failed_conversations"] = failed_conversations
+        manifest["completed_questions"] = len(prediction_records)
+        manifest["prediction_file_sha256"] = file_sha256(paths.method_predictions_path)
+        manifest["stages"] = stages
+        atomic_write_json(paths.manifest_path, manifest)
 
     if completed_conversations == 0 and failed_conversations > 0:
         if first_error is not None:
@@ -413,10 +596,6 @@ def run_predictions(
         raise RuntimeError(
             f"All {failed_conversations} conversations failed in run '{run_context.run_id}'. Check logs/events.jsonl for details."
         )
-
-    atomic_write_jsonl(paths.method_predictions_path, prediction_records)
-    atomic_write_jsonl(paths.answer_prompts_path, answer_prompt_records)
-    atomic_write_json(paths.conversation_status_path, conversation_status)
 
     efficiency_metrics = _efficiency_metrics(
         client_ingest_ms=session_ingest_latencies_ms,
@@ -447,23 +626,77 @@ def run_predictions(
 def _build_manifest(
     *,
     run_context: RunContext,
-    dataset_name: str,
+    dataset: Dataset,
     benchmark_variant: str,
     policy: PredictionRunPolicy,
+    question_set_sha256: str,
+    expected_conversations: int,
+    expected_questions: int,
+    is_streaming: bool,
+    is_smoke: bool,
+    is_mock: bool,
+    run_mode: str,
     manifest_extra: dict[str, Any] | None,
+    protocol_snapshot: dict[str, Any] | None,
+    shared_baseline: dict[str, Any] | None,
+    memory_server_meta: dict[str, Any] | None,
+    provider: MemoryProvider,
+    prior_manifest: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    extra = dict(manifest_extra or {})
+    provider_method = getattr(provider, "method_name", None) or run_context.method_name
+    declared_server = dict(memory_server_meta or {})
+    server_info = {
+        "provider_method": provider_method,
+        "declared_method": str(
+            declared_server.get("declared_method")
+            or extra.get("declared_server_method")
+            or "undeclared"
+        ),
+        "declared_version": str(
+            declared_server.get("declared_version")
+            or extra.get("declared_server_version")
+            or "undeclared"
+        ),
+        "note": "Black-box Memory Server identity is caller-declared and cannot be independently verified.",
+    }
+    prior_stages = dict((prior_manifest or {}).get("stages") or {})
     manifest: dict[str, Any] = {
         "run_id": run_context.run_id,
-        "benchmark_name": dataset_name,
+        "run_mode": run_mode,
+        "status": "running",
+        "benchmark_name": dataset.dataset_name,
         "benchmark_variant": benchmark_variant,
+        "streaming": is_streaming,
         "method_name": run_context.method_name,
         "model_name": run_context.model_name,
-        "started_at": run_context.started_at,
+        "started_at": (prior_manifest or {}).get("started_at") or run_context.started_at,
         "max_workers": policy.max_workers,
         "dataset_was_truncated": policy.dataset_was_truncated,
+        "is_smoke": is_smoke,
+        "is_mock": is_mock,
+        "expected_conversations": expected_conversations,
+        "expected_questions": expected_questions,
+        "question_set_sha256": question_set_sha256,
+        "data_identity": {
+            "source_path": dataset.metadata.get("source_path") or dataset.metadata.get("source_dir"),
+            "split": dataset.metadata.get("split") or dataset.metadata.get("variant") or benchmark_variant,
+            "loaded_question_count": dataset.metadata.get("loaded_question_count", expected_questions),
+            "mapped_six_capability_question_count": dataset.metadata.get(
+                "mapped_six_capability_question_count"
+            ),
+            "unmapped_question_count": dataset.metadata.get("unmapped_question_count"),
+        },
+        "memory_server": server_info,
+        "shared_protocol": {
+            "protocol_version": "1.0",
+            "shared_global": shared_baseline or {},
+            "benchmark_profile": protocol_snapshot or {},
+        },
+        "stages": prior_stages,
     }
-    if manifest_extra:
-        manifest.update(manifest_extra)
+    if extra:
+        manifest.update(extra)
     return manifest
 
 
@@ -517,36 +750,6 @@ def _efficiency_metrics(
     return metrics
 
 
-def _ingest_conversation(
-    *,
-    conversation: Conversation,
-    isolation_key: str,
-    provider: MemoryProvider,
-    dataset_was_truncated: bool = False,
-) -> tuple[list[float], list[float | None]]:
-    client_latencies_ms: list[float] = []
-    server_latencies_ms: list[float | None] = []
-    num_sessions = len(conversation.sessions)
-    for s_idx, session in enumerate(conversation.sessions):
-        is_last_session = (s_idx == num_sessions - 1) and not dataset_was_truncated
-        request = IngestRequest(
-            isolation_key=isolation_key,
-            session=session,
-            metadata={"is_last_session": is_last_session},
-            idempotency_key=f"{isolation_key}:{session.session_id}",
-        )
-        start = time.perf_counter()
-        result = provider.ingest(request)
-        wall_ms = (time.perf_counter() - start) * 1000.0
-        if not result.is_success:
-            raise RuntimeError(
-                f"Ingest failed with code={result.code} for session '{session.session_id}': {result.message}"
-            )
-        client_latencies_ms.append(wall_ms)
-        server_latencies_ms.append(result.latency_ms)
-    return client_latencies_ms, server_latencies_ms
-
-
 def _retrieve_and_answer_question(
     *,
     question: Question,
@@ -557,7 +760,6 @@ def _retrieve_and_answer_question(
         Callable[[Question, RetrievePayload], AnswerPromptResult] | None
     ),
     prediction_transform: Callable[[AnswerResult], AnswerResult] | None,
-    top_k: int,
 ) -> tuple[dict[str, Any], dict[str, Any], float, float | None, int, str]:
     """对单个问题执行记忆检索 (`retrieve`)、统计检索耗时与 Context Tokens，并生成回答 (`answer`)。"""
 
@@ -565,13 +767,6 @@ def _retrieve_and_answer_question(
         isolation_key=isolation_key,
         query=question.text,
         question_time=question.question_time,
-        top_k=top_k,
-        question_id=question.question_id,
-        metadata={
-            key: value
-            for key, value in question.metadata.items()
-            if key not in _RETRIEVE_METADATA_BLOCKLIST
-        },
     )
 
     start = time.perf_counter()
@@ -758,10 +953,184 @@ def _write_question_artifacts(
     atomic_write_jsonl(paths.evaluator_private_labels_path, private_rows)
 
 
+def run_offline_answer(
+    run_dir: str | Path,
+    answer_reader: FrameworkAnswerReader,
+    *,
+    expected_benchmark: str | None = None,
+    max_workers: int = 1,
+    answer_protocol_snapshot: dict[str, Any] | None = None,
+) -> PredictionRunSummary:
+    """复用已保存的 `formatted_memory` 离线重跑 Answer LLM，不访问 Memory Server。"""
+    if max_workers < 1:
+        raise ConfigurationError("max_workers must be at least 1")
+
+    paths = ExperimentPaths.create(run_dir)
+    if not paths.manifest_path.is_file():
+        raise ConfigurationError(f"manifest.json is missing: {paths.manifest_path}")
+    manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+    benchmark_name = str(manifest.get("benchmark_name") or "").strip()
+    if expected_benchmark is not None and benchmark_name != expected_benchmark:
+        raise ConfigurationError(
+            f"artifact benchmark mismatch: expected {expected_benchmark}, got {benchmark_name}"
+        )
+
+    if not paths.public_questions_path.is_file():
+        raise ConfigurationError(f"public_questions is missing: {paths.public_questions_path}")
+    if not paths.answer_prompts_path.is_file():
+        raise ConfigurationError(
+            f"answer_prompts.prediction.jsonl is missing: {paths.answer_prompts_path}"
+        )
+
+    public_rows = read_jsonl(paths.public_questions_path)
+    prompt_rows = read_jsonl(paths.answer_prompts_path)
+    if not prompt_rows:
+        raise ConfigurationError(
+            f"No saved retrieval contexts in {paths.answer_prompts_path}; run query or full run first."
+        )
+
+    public_by_id = {str(row["question_id"]): row for row in public_rows}
+    prompt_by_id = {str(row["question_id"]): row for row in prompt_rows}
+
+    work_items: list[tuple[int, Question, dict[str, Any]]] = []
+    for idx, pub in enumerate(public_rows):
+        qid = str(pub["question_id"])
+        if qid not in prompt_by_id:
+            continue
+        q = Question(
+            question_id=qid,
+            conversation_id=str(pub["conversation_id"]),
+            text=str(pub["question_text"]),
+            question_time=pub.get("question_time"),
+            category=pub.get("category"),
+            capability=pub.get("capability"),
+            options=dict(pub.get("options") or {}),
+            after_session_id=pub.get("after_session_id"),
+            metadata=dict(pub.get("metadata") or {}),
+        )
+        work_items.append((idx, q, prompt_by_id[qid]))
+
+    def _answer_one(item: tuple[int, Question, dict[str, Any]]) -> tuple[int, dict[str, Any], dict[str, Any]]:
+        idx, question, saved_prompt = item
+        formatted_memory = str(saved_prompt.get("formatted_memory", ""))
+        payload = RetrievePayload(formatted_memory=formatted_memory)
+        prompt_result = answer_reader.build_prompt(question, payload)
+        answer = answer_reader.generate_answer(question=question, retrieval=prompt_result)
+
+        client_ret_ms = saved_prompt.get("client_retrieve_latency_ms", saved_prompt.get("retrieve_latency_ms"))
+        server_ret_ms = saved_prompt.get("server_retrieve_latency_ms")
+        ctx_tokens = saved_prompt.get("retrieved_context_tokens")
+        token_method = saved_prompt.get("retrieved_context_token_method")
+        if ctx_tokens is None:
+            ctx_tokens, token_method = count_context_tokens(formatted_memory)
+
+        merged_metadata = dict(answer.metadata)
+        merged_metadata.update(
+            {
+                "retrieve_latency_ms": client_ret_ms,
+                "client_retrieve_latency_ms": client_ret_ms,
+                "server_retrieve_latency_ms": server_ret_ms,
+                "retrieved_context_tokens": ctx_tokens,
+                "retrieved_context_token_method": token_method,
+            }
+        )
+        pred_record = {
+            "question_id": question.question_id,
+            "conversation_id": question.conversation_id,
+            "answer": answer.answer,
+            "metadata": merged_metadata,
+        }
+        updated_prompt = dict(saved_prompt)
+        updated_prompt["answer_prompt"] = prompt_result.answer_prompt
+        return idx, pred_record, updated_prompt
+
+    answered: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    if max_workers > 1 and len(work_items) > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_answer_one, item) for item in work_items]
+            for fut in as_completed(futures):
+                answered.append(fut.result())
+    else:
+        for item in work_items:
+            answered.append(_answer_one(item))
+
+    answered.sort(key=lambda item: item[0])
+    new_preds = [item[1] for item in answered]
+    new_prompts = [item[2] for item in answered]
+
+    atomic_write_jsonl(paths.method_predictions_path, new_preds)
+    atomic_write_jsonl(paths.answer_prompts_path, new_prompts)
+
+    existing_summary: dict[str, Any] = {}
+    if paths.summary_path.is_file():
+        existing_summary = json.loads(paths.summary_path.read_text(encoding="utf-8"))
+
+    efficiency_metrics = dict(existing_summary.get("efficiency_metrics") or {})
+    total_conversations = int(
+        existing_summary.get("total_conversations")
+        or manifest.get("expected_conversations")
+        or len({row["conversation_id"] for row in public_rows})
+    )
+    completed_conversations = len({row["conversation_id"] for row in new_preds})
+
+    updated_at = datetime.now(timezone.utc).isoformat()
+    pred_sha256 = file_sha256(paths.method_predictions_path)
+    stages = dict(manifest.get("stages") or {})
+    stages["answer"] = {
+        "status": "completed",
+        "completed_at": updated_at,
+        "offline": True,
+        "completed_questions": len(new_preds),
+        "answer_model": answer_reader.client.model_name,
+        "answer_prompt_sha256": (answer_protocol_snapshot or {}).get("answer_prompt_sha256"),
+        "answer_llm": (answer_protocol_snapshot or {}).get("answer_llm"),
+    }
+    manifest["model_name"] = answer_reader.client.model_name
+    manifest["completed_questions"] = len(new_preds)
+    manifest["prediction_file_sha256"] = pred_sha256
+    manifest["stages"] = stages
+    if isinstance(answer_reader.client, FakeAnswerLLMClient):
+        manifest["is_mock"] = True
+    if answer_protocol_snapshot:
+        shared_proto = dict(manifest.get("shared_protocol") or {})
+        bench_prof = dict(shared_proto.get("benchmark_profile") or {})
+        for k in ("answer_llm", "answer_prompt_sha256"):
+            if k in answer_protocol_snapshot:
+                bench_prof[k] = answer_protocol_snapshot[k]
+        if "prompts" in answer_protocol_snapshot:
+            prompts_copy = dict(bench_prof.get("prompts") or {})
+            for pk in ("answer_system", "answer_user", "task_answer_prompts"):
+                if pk in answer_protocol_snapshot["prompts"]:
+                    prompts_copy[pk] = answer_protocol_snapshot["prompts"][pk]
+            bench_prof["prompts"] = prompts_copy
+        shared_proto["benchmark_profile"] = bench_prof
+        manifest["shared_protocol"] = shared_proto
+    manifest["answer_model"] = answer_reader.client.model_name
+    atomic_write_json(paths.manifest_path, manifest)
+
+    summary = PredictionRunSummary(
+        run_id=str(manifest.get("run_id") or paths.run_dir.name),
+        dataset_name=benchmark_name,
+        total_conversations=total_conversations,
+        completed_conversations=completed_conversations,
+        total_questions=len(public_by_id),
+        completed_questions=len(new_preds),
+        prediction_path=str(paths.method_predictions_path),
+        private_label_path=str(paths.evaluator_private_labels_path),
+        summary_path=str(paths.summary_path),
+        efficiency_metrics=efficiency_metrics,
+        failed_conversations=max(0, total_conversations - completed_conversations),
+    )
+    atomic_write_json(paths.summary_path, summary.to_dict())
+    return summary
+
+
 __all__ = [
     "PredictionRunPolicy",
     "PredictionRunSummary",
+    "compute_question_set_sha256",
     "count_context_tokens",
     "default_isolation_key",
+    "run_offline_answer",
     "run_predictions",
 ]

@@ -1,0 +1,29 @@
+{
+  "simple": {
+    "daily": [
+      {
+        "tid": "smoke_membench_1",
+        "message_list": [
+          {
+            "user": "At time '2024-03-01 09:00', I bought green tea at the market.",
+            "agent": "Got it, you bought green tea on March 1."
+          }
+        ],
+        "QA": {
+          "qid": "0",
+          "time": "2024-03-02 10:00",
+          "question": "What drink did I buy at the market?",
+          "choices": {
+            "A": "Black coffee",
+            "B": "Green tea",
+            "C": "Orange juice",
+            "D": "Sparkling water"
+          },
+          "ground_truth": "B",
+          "answer": "Green tea",
+          "target_step_id": [0]
+        }
+      }
+    ]
+  }
+}

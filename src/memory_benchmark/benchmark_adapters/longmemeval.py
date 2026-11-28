@@ -34,7 +34,6 @@ LONGMEMEVAL_VARIANT_PATHS: dict[str, Path] = {
     "m_cleaned": Path("data/longmemeval/longmemeval_m_cleaned.json"),
 }
 LONGMEMEVAL_SOURCE_PATH = str(LONGMEMEVAL_VARIANT_PATHS["s_cleaned"])
-NORMALIZED_ROLES = {"user", "assistant", "system"}
 PRIVATE_MESSAGE_KEYS = {
     "answer",
     "answer_session_ids",
@@ -317,7 +316,6 @@ def _turn_from_raw(raw_turn: object, session_id: str, turn_index: int) -> Turn:
         turn_id=turn_id,
         speaker=speaker,
         content=content,
-        normalized_role=_normalized_role(role),
         metadata=_public_message_metadata(raw_turn),
     )
 
@@ -341,13 +339,6 @@ def _has_blank_message_content(raw_turn: dict[str, Any]) -> bool:
         if key in raw_turn and _optional_text(raw_turn.get(key)) is None:
             return True
     return False
-
-
-def _normalized_role(role: str | None) -> str | None:
-    if role is None:
-        return None
-    normalized = role.lower()
-    return normalized if normalized in NORMALIZED_ROLES else None
 
 
 def _public_message_metadata(raw_turn: dict[str, Any]) -> dict[str, Any]:

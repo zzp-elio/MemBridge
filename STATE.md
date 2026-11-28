@@ -4,17 +4,15 @@
 
 ## 当前焦点
 
-- 重构前参考基线：`74331c47e95072566596a3ea458ce69479e7dc94`（GitHub main）。本地可能有不同提交或未提交改动，开始前核对。
-- 原有 0.2.0 已具备五种 Adapter、HTTP Provider、Answer Reader、Evaluator、并发 Runner 与 JSONL 产物；此前 GitHub Actions 显示通过，不代表当前工作树或真实全量实验已验。
-- 用户曾接入 Mem0、MemoryOS、LightMem、SimpleMem、AMem 等，主要运行 LoCoMo；五个完整 Benchmark 并未全部验证。
-- 本轮目标：回收工程掌控力，精简协议与模块，实现双模式评测、低成本复用与测试；不追求 AML 公共平台的功能。
+- 原有 0.2.0 已具备五种 Adapter；本轮按 [重构契约](docs/decisions/001-refactor-contract.md) 与 [目标架构](docs/architecture.md) 完成 `task-001` 至 `task-004` 全部重构与离线回归。
+- 当前默认不触发真实付费 LLM API 与真实 Memory Server Docker 适配。
 
 ## 任务表
 
-- [task-001](docs/tasks/task-001.md) | todo | 基线核对、开发规范与协议精简
-- [task-002](docs/tasks/task-002.md) | todo | 原生数据与评测协议、执行流水线重构
-- [task-003](docs/tasks/task-003.md) | todo | 实验产物、配置快照与融合评测
-- [task-004](docs/tasks/task-004.md) | todo | 固定冒烟集合、并发测试与文档收口
+- [task-001](docs/tasks/task-001.md) | done | 基线核对、开发规范与协议精简
+- [task-002](docs/tasks/task-002.md) | done | 原生数据与评测协议、执行流水线重构
+- [task-003](docs/tasks/task-003.md) | done | 实验产物、配置快照与融合评测
+- [task-004](docs/tasks/task-004.md) | done | 固定冒烟集合、并发测试与文档收口
 
 ## 当前技术决定
 
@@ -22,4 +20,4 @@
 
 ## 验证状态
 
-尚未在本轮工作树执行测试、真实 HTTP 冒烟或正式评测。具体证据后续填入对应任务卡，不在这里重复长日志。
+已执行全量离线自动化测试（`uv run pytest -v`：56 passed）、任务一致性校验（`uv run python scripts/check_tasks.py`：`Task consistency OK: 4 cards`）、本地 `data/` 五基准全量/抽样离线加载，以及基于本地 loopback HTTP 与 Fake OpenAI Stub 的 12 题五基准冒烟与 `Barrier` 并发验证；真实付费外部 LLM API、全量真实实验产物及外部真实 Memory Server（如 Mem0/LightMem 等）均未在本轮运行，不作虚构宣称。具体记录见各任务卡备注。

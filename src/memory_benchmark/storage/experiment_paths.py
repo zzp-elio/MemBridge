@@ -123,6 +123,12 @@ class ExperimentPaths:
         safe = _safe_metric_path_component(metric_name)
         return self.summaries_dir / f"summary.{safe}.json"
 
+    def native_report_path(self, metric_name: str | None = None) -> Path:
+        if metric_name:
+            safe = _safe_metric_path_component(metric_name)
+            return self.summaries_dir / f"native_report.{safe}.json"
+        return self.summaries_dir / "native_report.json"
+
 
 def _safe_metric_path_component(metric_name: str) -> str:
     if not isinstance(metric_name, str) or not metric_name:

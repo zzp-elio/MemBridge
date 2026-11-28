@@ -1,6 +1,6 @@
 # MemBridge · AGENTS.md
 
-> 静态核心：产品定位、需求、规范和开发方式。当前进度只看 `STATE.md`；技术决定见 `docs/decisions/`；任务执行见 `docs/tasks/`。
+> 静态核心：产品定位、需求、规范和开发方式。全局目标架构见 [docs/architecture.md](docs/architecture.md)；当前进度只看 `STATE.md`；技术决定见 `docs/decisions/`；任务执行见 `docs/tasks/`。
 
 ## 1. 产品定位
 
@@ -26,10 +26,10 @@ MemBridge 是面向 AI Agent 长期记忆系统的轻量级本地 CLI 评测框�
 
 ## 4. 文档与任务约定（继承 PalBot）
 
-- `AGENTS.md`：静态产品要求与规范；`STATE.md`：当前焦点、任务状态、真实验证边界。
+- `AGENTS.md`：静态产品要求与规范；[docs/architecture.md](docs/architecture.md)：全局目标架构与模块边界；`STATE.md`：当前焦点、任务状态、真实验证边界。
 - `docs/tasks/task-NNN.md`：任务卡，frontmatter 包含 id/title/status/depends_on/created；状态 todo/doing/done/blocked。正文首句“开始前先读 AGENTS.md 和 STATE.md。”；固定章节：为什么做、参考的 OSS 实现、如何做（技术实现）、要创建或修改的文件、验收标准、不要做的事、备注。
 - `docs/decisions/`：技术决定，编号递增；已采纳正文不覆写，变更另写决定并标注替代关系。`docs/research/`：可核查的调研证据，区分事实、推断、未验证。`docs/guide/`：面向人类的实现讲解，以实际代码为准。`docs/testing.md`：测试入口、真实覆盖和限制。
-- 任务开始前读本文件、STATE、当前卡及关联决定；检查设计是否符合目标。复杂或影响评测语义的设计先查上游官方实现/适用 OSS，记录版本、文件与证据；无需为简单改名或常规 Python 写法硬找 OSS。
+- 任务开始前读本文件、[docs/architecture.md](docs/architecture.md)、STATE、当前卡及关联决定；检查设计是否符合目标。复杂或影响评测语义的设计先查上游官方实现/适用 OSS，记录版本、文件与证据；无需为简单改名或常规 Python 写法硬找 OSS。
 - 一次一张卡，依赖 done 后才认领。动手前同步卡片和 STATE 为 doing；逐条验收后再设 done，无法验证的内容明确记录，真正阻塞则设 blocked。完成卡只追加备注，避免改写历史。
 - 本轮用户已授权下列重构任务连续执行，不需要每张卡重新等审批；新增产品功能、改变已定评测语义、真实付费实验、远程 push 等不在授权内。遇到重大歧义先记录并询问；可独立完成其他无冲突工作。可在卡中补充合理的文件改动及理由，不机械照搬建议目录。
 - 每张卡收尾运行对应测试、`python scripts/check_tasks.py`（或 `uv run python ...`）、`git diff --check`。报告真实结果、跳过项、限制、未验内容。全量离线测试在末卡执行。提交按本地用户指示，默认不推送。

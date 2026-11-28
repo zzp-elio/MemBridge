@@ -132,3 +132,10 @@ class DataLeakageError(MemoryBenchmarkError):
         """
 
         super().__init__(f"Private data leakage risk: {message}")
+
+
+class ContextLengthExceededError(MemoryBenchmarkError):
+    """输入 Prompt 超出模型物理上下文上限（禁止静默裁剪）。"""
+
+    def __init__(self, message: str):
+        super().__init__(message)
