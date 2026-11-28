@@ -247,8 +247,8 @@ Verify checksums via `cd data && shasum -a 256 -c checksums.sha256`. Do not comm
 
 ### Run one benchmark
 
-- **Prerequisites**: Target dataset downloaded in `data/`; production Memory Server running; non-`undeclared` `--server-method` and `--server-version` provided (mandatory if the run will later enter formal `aggregate`).
-- **Concurrency Note**: Increasing `-w` improves wall-clock speed across conversations, but concurrent server contention alters measured `ingest_latency_ms` / `retrieve_latency_ms`.
+- **Prerequisites**: Download the target dataset to `data/` and start your memory server. Provide `--server-method` and `--server-version` if you intend to use the result for formal aggregation.
+- **Concurrency and reruns**: Choose `-w` according to server capacity; more workers may improve throughput but also affect latency. Use a new `--run-id` for a new run, or use offline `answer` / `eval`.
 
 ```bash
 uv run membridge run \
@@ -318,7 +318,7 @@ uv run membridge eval --run-dir outputs/mymem_beam_staged --metrics llm_judge -w
 
 ### Aggregate existing runs
 
-Combine 5 explicitly chosen runs into a unified 6-capability pooled micro-average report:
+Supply five completed run directories (replace the example paths below with your actual directories). Aggregation reads local results without calling the memory server or models.
 
 - **Formal mode** (default): provide five complete runs matching the variants, question sets, and scoring protocols in `configs/suite.yaml`. Runs must use consistent memory-system declarations and compatible model settings, with complete scores for current predictions. Smoke, mock, and subset runs are not eligible.
 - **Diagnostic Mode (`--diagnostic`)**: Inspects partial/smoke/mock/single-benchmark runs with `formal_eligible=false`, `provisional=true`, and explicit `diagnostic_reasons`.
@@ -338,7 +338,7 @@ uv run membridge aggregate \
 
 ### Debug with a small subset
 
-For local debugging on truncated real data, use these options to limit the dataset: `-c` / `--max-conversations`, `-q` / `--max-questions` (alias `--max-questions-per-conversation`), `--max-sessions` (alias `--max-sessions-per-conversation`), and `--max-turns` (alias `--max-turns-per-session`). Any truncated run records `dataset_was_truncated: true` and `formal_eligible: false`, and is **rejected by formal `aggregate`**.
+Use these options to limit the dataset for local debugging: `-c` / `--max-conversations`, `-q` / `--max-questions` (alias `--max-questions-per-conversation`), `--max-sessions` (alias `--max-sessions-per-conversation`), and `--max-turns` (alias `--max-turns-per-session`). Any truncated run records `dataset_was_truncated: true` and `formal_eligible: false`, and is **rejected by formal `aggregate`**.
 
 ```bash
 # Local zero-API sanity check on 1 LoCoMo conversation (diagnostic only)
@@ -364,13 +364,13 @@ Individual reports group scores by native question category and metric. The fusi
 | **Refusal & Boundary** | Correctly identify unmentioned topics and politely refuse | LongMemEval `_abs` abstention; BEAM `abstention`; HaluMem `Memory Boundary` |
 | **Personalization** | Strictly adhere to previously established user preferences | LongMemEval `single-session-preference`; BEAM `preference_following` |
 
-> **Excluded from 6-Capability Fusion (Preserved in Native Reports)**: LoCoMo category 3 open-domain common-sense questions, BEAM contradiction/instruction/summarization tasks, MemBench `highlevel`/`noisy`/`post_processing`, and HaluMem `Memory Conflict` / `Generalization & Application`.
+> **Excluded from 6-Capability Fusion (Preserved in Native Reports)**: LoCoMo category 3 open-domain common-sense questions, BEAM contradiction/instruction/summarization tasks, MemBench `highlevel`/`highlevel_rec`/`noisy`/`post_processing`, and HaluMem `Memory Conflict` / `Generalization & Application`.
 
 Scores and efficiency are reported separately. Undecidable or failed judgments reduce scoring coverage and make a run ineligible for formal fusion. See the [experiment and reporting guide](docs/guide/experiments-and-reporting.md) for details.
 
 ## Experiment outputs
 
-Every run isolates outputs inside its own `outputs/<run_id>/` directory. Occupying an existing directory with `run` or `ingest` is **refused** to prevent overwriting prior results (only `query` reuses an existing `ingest` directory):
+Every run isolates outputs inside its own `outputs/<run_id>/` directory. `run` and `ingest` refuse to overwrite a non-empty run directory. Use `query` to reuse a completed ingestion run:
 
 ```text
 outputs/<run_id>/
