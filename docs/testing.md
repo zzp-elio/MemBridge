@@ -1,4 +1,4 @@
-# MemBridge 测试说明与质量门禁
+# MemBridge 测试说明
 
 > 默认离线 `uv run pytest` **不调用任何外部 LLM API 或远程 Memory Server**：全部自动化验证通过本地 `MockMemoryProvider`、本地 loopback `ThreadingHTTPServer`、本地 Fake OpenAI `/v1/chat/completions` Stub 与离线人工合成分数完成。
 
@@ -19,14 +19,14 @@ git diff --check
 
 ## 2. 按业务模块组织的测试索引
 
-| 测试模块 | 验证的核心行为 | 防止的真实问题 |
+| 测试模块 | 验证的核心行为 | 覆盖的异常情况 |
 |---|---|---|
 | [`tests/test_core_entities_and_validators.py`](../tests/test_core_entities_and_validators.py) | `Question`/`Session`/`Conversation`/`Dataset` 公私隔离；`after_session_id` 引用校验；6 类能力映射与未映射返回 `None`；安全模板变量注入与列表型 rubric 渲染 | 标准答案/私有 metadata 泄露给被测方；未知 `after_session_id` 静默滑成尾题；Prompt 出现 `{...}` 残留或 JSON 花括号引发 `KeyError` |
 | [`tests/test_config.py`](../tests/test_config.py) | 嵌套环境变量占位符解析；`configs/application.yaml` + `configs/benchmarks/*.yaml` + `configs/suite.yaml` 层级覆盖；API Key 脱敏；`--print-config` | `api_key` 明文进入日志/traceback/snapshot；profile 配置覆盖失效；单 benchmark 默认 `variant`/`metrics`/`streaming` 读取错误 |
 | [`tests/test_provider_protocol.py`](../tests/test_provider_protocol.py) | `Result[T]` 成功与错误语义；`IngestRequest`/`RetrieveRequest` 严格 JSON 字段白名单；空记忆 `""` 与非字符串/缺失 `formatted_memory` 区分；读写差异化重试边界；`latency_ms` 不被客户端耗时覆盖；`examples/memory_server.py` 真实 HTTP Socket 往返 | 透传 `metadata`/`top_k`/`question_id`/`is_last_session`；将空记忆误判崩溃或忽略非字符串协议错；对已提交超时的 `/ingest` 盲目重试导致重复写入；缺失服务端耗时时伪造为客户端时间 |
 | [`tests/test_benchmark_adapters.py`](../tests/test_benchmark_adapters.py) | 原生 Adapter 保留未映射 6 类题目并统计 `mapped_six_capability_question_count`/`unmapped_question_count`；5 套打包 smoke fixture 通过正式原生 Adapter 加载；本地 `data/` 完整五基准加载与 HaluMem `key_memory_points` 注入 | `load()` 前置删题破坏独立评测；`MemBenchAdapter(limit=1)` 遇到未映射题空转；smoke fixture 格式与真实上游 Adapter 契约脱节 |
 | [`tests/test_readers_and_evaluators.py`](../tests/test_readers_and_evaluators.py) | `ExactMatch` 整 token 选择题判分；Pydantic 双模式 (`binary` vs `rubric` 0/0.5/1.0) 与 `UNDECIDABLE`/`JUDGE_ERROR`；BEAM 逐条 `rubric` 均值、原生 `score` JSON 兼容、partial `JUDGE_ERROR`/`UNDECIDABLE` 整题升级、`event_ordering` LLM 对齐 P/R/F1 与 Kendall `tau_norm`；LongMemEval `task_judge_prompts` & `Current Date` / HaluMem `key_memory_points` / MemBench 选项拼接；`ContextLengthExceededError` 显式报错 | 二元裁判输出非法 `PARTIAL`；BEAM 把整题揉成单次 judge 或吞掉 rubric 错误；模型上下文超限静默裁剪；LongMemEval 拒答/时序与 BEAM 事件排序走错规则 |
-| [`tests/test_runners_and_concurrency.py`](../tests/test_runners_and_concurrency.py) | 全流程 Runner、非 200 报错、客户端 vs 服务端耗时分离、缺失记 0 与 `UNDECIDABLE` 统一分母、独立报告不再输出 6 类汇总、静态 `run` 与 `ingest`+`query`+`eval` 语义等价；HaluMem 严格交错与禁拆段；`ThreadingHTTPServer` + `threading.Barrier` 并发测试（静态 `w=2/3` 与流式 503 重试/单对话故障隔离） | 用睡秒数猜并发导致假阳性；同一 `isolation_key` 内乱序或泄露未来 session；独立 `summary` 误混入六大能力分；单对话失败丢失整批 |
+| [`tests/test_runners_and_concurrency.py`](../tests/test_runners_and_concurrency.py) | 全流程 Runner、非 200 报错、客户端 vs 服务端耗时分离、缺失记 0 与 `UNDECIDABLE` 统一分母、独立报告按原生题型统计、静态 `run` 与 `ingest`+`query`+`eval` 语义等价；HaluMem 严格交错与禁拆段；`ThreadingHTTPServer` + `threading.Barrier` 并发测试（静态 `w=2/3` 与流式 503 重试/单对话故障隔离） | 用睡秒数猜并发导致假阳性；同一 `isolation_key` 内乱序或泄露未来 session；独立 `summary` 误混入六大能力分；单对话失败丢失整批 |
 | [`tests/test_reporting_and_aggregate.py`](../tests/test_reporting_and_aggregate.py) | Conversation 增量持久化；静态 `query` 复用校对（Session/Turn 内容与时间、`options` 指纹、声明继承/冲突、URL 变更 stderr 告警）；离线 `answer`/`eval` 记录 `per_rubric`/`compute_event_ordering` 与真实配置并检测磁盘预测 SHA-256 篡改；LongMemEval `task_averaged_score` 与 BEAM `event_ordering_metrics` 原生汇总；默认 `configs/suite.yaml` 拒绝小样本及基于独立 `suite_path` 的正式准入与 `--diagnostic` | 误用 5 基准均分的宏平均；`query` 漏检 Session/Turn 变更或误吞显式服务冲突；小样本或 `undeclared` 混入正式聚合；离线重答/篡改预测后误聚合旧评分 |
 | [`tests/test_cli_and_smoke.py`](../tests/test_cli_and_smoke.py) | 全量 CLI 子命令参数、run_id 冲突拒绝与流式分阶段守卫；真实本地 HTTP 服务 + 本地 Fake `/v1/chat/completions` Stub 跑通五基准 12 题固定 smoke (`w=1` 与 `w=2`，含 BEAM 逐条 rubric 13 次 JSON Judge 与 `event_ordering` 等价对齐)；合法空记忆/错答/`UNDECIDABLE` 与协议错/`JUDGE_ERROR`/目录冲突退出码；README 与指南链接防漂移 | CLI 静默吞掉协议或裁判解析错误返回 0；`run -b all --smoke` 遗漏分支；文档路径漂移 |
 
