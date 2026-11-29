@@ -57,10 +57,6 @@ uv run membridge run -b all --smoke \
 
 No dataset download is needed. The suite contains **12 questions across five benchmarks** and sends 14 session-ingest requests in a clean run. The reference server stores text in memory only; the configured Answer and Judge models make real API calls and may incur charges.
 
-![Actual terminal capture of the offline smoke suite](assets/terminal-progress-smoke.svg)
-
-*Terminal capture from a local echo server and stub LLM run. It demonstrates live progress and pipeline completion, not real model accuracy. The real Mem0 smoke run is documented separately below.*
-
 Results are saved in `outputs/smoke_demo_01__<benchmark>/` and `outputs/smoke_demo_01_aggregate.json`. Smoke reports are diagnostic, not formal benchmark scores. Use a new run ID for a new experiment.
 
 > For an API-free check, run `uv run pytest -q`. To inspect the resolved, key-redacted configuration, run `uv run membridge run -b beam --print-config`. Run from the repository root or specify `--project-root`.
@@ -93,23 +89,7 @@ The service must isolate memory by key and make successful writes available to s
 
 See the [full JSON contract](docs/guide/cli-and-artifacts.md) and [minimal Python server](examples/memory_server.py).
 
-### Try Mem0 OSS with Docker
-
-A real reference integration is included: **Mem0 OSS 2.0.4 + Qdrant**, with persistent storage and a thin HTTP wrapper.
-
-```bash
-cp integrations/mem0/.env.example integrations/mem0/.env
-# Set the memory extraction and embedding API configuration
-(cd integrations/mem0 && docker compose up -d --build --wait)
-
-uv run membridge run -b all --smoke \
-  -u http://127.0.0.1:8002 \
-  --server-method mem0 --server-version 2.0.4-oss -w 2
-```
-
-Configure the root `.env` for Answer/Judge as in Quick start. This command calls real LLM and embedding APIs. The reference integration completed all 12 smoke questions with `gpt-4o-mini` and `text-embedding-3-small`; this verifies the pipeline, not full-dataset accuracy.
-
-[Mem0 setup, persistence and limitations](integrations/mem0/README.md) · [Real smoke verification record](docs/research/mem0-integration.md)
+A containerized reference implementation is available in [the integration guide](integrations/mem0/README.md). Use it to explore a working adapter, or connect your own memory system through the same contract.
 
 ## Run experiments
 
@@ -167,7 +147,7 @@ The framework records client-observed latency and returned-memory tokens; it doe
 | --- | --- |
 | [System architecture](docs/architecture.md) | [HTTP contract, CLI and artifacts](docs/guide/cli-and-artifacts.md) |
 | [Pipeline and concurrency](docs/guide/pipeline-and-concurrency.md) | [Experiment reuse and reporting](docs/guide/experiments-and-reporting.md) |
-| [Benchmark protocols](docs/research/benchmark-protocols.md) | [Mem0 integration](integrations/mem0/README.md) |
+| [Benchmark protocols](docs/research/benchmark-protocols.md) | [Reference integration](integrations/mem0/README.md) |
 | [Technical guide](docs/guide/README.md) | [Testing and validation boundaries](docs/testing.md) |
 
 ```bash
@@ -179,6 +159,6 @@ The default tests use local HTTP and mock models, without external model API cal
 
 ## License & acknowledgements
 
-MemBridge is released under [Apache-2.0](LICENSE). Thanks to the authors of LoCoMo, LongMemEval, BEAM, MemBench, HaluMem and Mem0. The benchmark links above point to their upstream projects.
+MemBridge is released under [Apache-2.0](LICENSE). Thanks to the authors of LoCoMo, LongMemEval, BEAM, MemBench, and HaluMem. The benchmark links above point to their upstream projects.
 
 External datasets and upstream implementations retain their respective license terms; the framework license does not grant dataset redistribution rights. See [upstream license notes](docs/research/benchmark-protocols.md) for scope and the unverified MemBench data redistribution terms.
