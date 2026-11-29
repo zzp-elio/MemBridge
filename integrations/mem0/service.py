@@ -78,7 +78,7 @@ class SQLiteSuccessStore:
             timeout=30.0,
         )
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ingested_sessions (
@@ -107,15 +107,22 @@ class SQLiteSuccessStore:
     def mark_completed(self, isolation_key: str, session_id: str) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO ingested_sessions (
-                    isolation_key, session_id, created_at
-                ) VALUES (?, ?, ?)
-                """,
-                (isolation_key, session_id, now_iso),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ingested_sessions (
+                        isolation_key, session_id, created_at
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (isolation_key, session_id, now_iso),
+                )
+                self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
 
     def close(self) -> None:
         with self._lock:
@@ -317,7 +324,20 @@ class Mem0BridgeService:
                     "latency_ms": _elapsed_ms(started),
                 }
 
-            self.store.mark_completed(isolation_key, session_id)
+            try:
+                self.store.mark_completed(isolation_key, session_id)
+            except Exception as exc:
+                logger.exception(
+                    "Failed to record ingest completion for isolation_key=%s session_id=%s",
+                    isolation_key,
+                    session_id,
+                )
+                return 500, {
+                    "code": 500,
+                    "message": f"Failed to record ingest completion: {exc}",
+                    "data": None,
+                    "latency_ms": _elapsed_ms(started),
+                }
             return 200, {
                 "code": 200,
                 "message": "ok",

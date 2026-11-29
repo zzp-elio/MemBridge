@@ -88,9 +88,20 @@
 
 ---
 
-## 4. 尚未验证范围
+## 4. 验证记录与未验证边界
 
-以下内容属于 `task-006` 至 `task-008` 待实施与待授权验证项，当前均**未运行**：
-1. `integrations/mem0/` 代码、静态 ingest --resume 及离线契约/恢复回归测试；
-2. `docker compose build` 与 `Mem0 + Qdrant` 容器真实健康启动；
-3. 真实付费 LLM / Embedding API 驱动下的五基准 12 题端到端 `--smoke` 运行。
+### 已完成验证
+
+1. **离线契约与恢复回归**：覆盖 [service.py](../../integrations/mem0/service.py)（`synchronous=FULL`、写入/提交回滚与 HTTP `500`、SQLite 重启幂等、`400` 空白键校验、说话人与有效时间转换、跨空间并发写及静态 `ingest --resume`），以及独立隔离环境下 [test_app.py](../../integrations/mem0/test_app.py) 对 `mem0ai==2.0.4` 发行包接口与 `MemoryConfig` Schema 的检验。
+2. **Docker 构建与无付费 API 就绪验证**：构建 [Dockerfile](../../integrations/mem0/Dockerfile)（`mem0ai[nlp]==2.0.4` + 预装 `en_core_web_sm` + `MEM0_TELEMETRY=false` + `uvicorn --workers 1`），配合 `qdrant/qdrant:v1.15.3` 启动通过 `/health` 与持久化 SQLite 初始化校验。
+3. **授权真实五基准 12 题 `--smoke` 摘要（2026-11-29，脱敏）**：
+   - 运行标识：`smoke_mem0_v204_20261129`（CLI 命令：`uv run membridge run -b all --smoke -u http://127.0.0.1:8002 --server-method mem0 --server-version 2.0.4-oss -w 2`），退出码 `0`，总耗时 `2m35.50s`（155.50s）。
+   - 实际模型与配置：`MEM0_LLM_MODEL=gpt-4o-mini`、`Answer/Judge LLM=gpt-4o-mini`、`MEM0_EMBEDDER_PROVIDER=openai`、`MEM0_EMBEDDER_MODEL=text-embedding-3-small`（`1536` 维）、`MEM0_TOP_K=20`、`MEM0_THRESHOLD=0.1`、`w=2` 并发。
+   - 链路与存储核查：容器日志共 70 行（仅含 1 条 `qdrant_client 1.20.0` vs 服务端 `1.15.3` 小版本提示 warning，无 `ERROR` / `Exception` 或 SDK 吞错记录）；Qdrant 生成 `15` 条主记忆点（`membridge_mem0`）与 `30` 条实体点（`membridge_mem0_entities`），`/app/data/ingest_state.db` 准确落盘 `14` 条成功 Session 记录，`/app/data/history.db` 含 `15` 条历史记录；全部产物经脚本检查无 `.env` 密钥泄露。
+   - 协议与统计核查：五基准 12 题完成率与评分覆盖率均为 `100%`（`judge_error_count=0`、`undecidable_count=0`、`missing_prediction_count=0`），`formal_eligible=false`、`provisional=true`。Answer LLM 实测合计 `2,369` tokens（`2,216` prompt + `153` completion）；各基准服务端平均写入耗时 `5,164.9–10,080.3 ms/session`、检索耗时 `539.1–1,434.8 ms/query`、返回记忆平均长度 `15.6–40.0 tokens`；HaluMem 严格按 `s1 -> q1`（`10 tokens`）再 `s2 -> q1`（`30 tokens`）交错隔离；BEAM `event_ordering` 同时保存逐条 rubric 均值与独立 `event_ordering_metrics`（含 `f1`/`tau_norm`）。
+   - 观察到的行为限制：如第 2.3 节预判，`smoke_locomo_b` 未提供 `session_time` 的对话中的 `"yesterday"` 被 Mem0 按容器当日 UTC 日期（`2026-11-29`）解析为 `"November 28, 2026"`；12 题诊断分值（合成微平均 `0.7917`）仅体现链路正常与提取/检索真实运作，不代表全量数据集效果。
+
+### 未验证范围
+
+- 全量 9,307 道原生题目 / 5,776 道融合题目的正式评测与真实 API 成本；
+- 其他记忆系统（如 MemoryOS、LightMem、SimpleMem、A-Mem 等）在本框架下的接入与跨系统对比实验。

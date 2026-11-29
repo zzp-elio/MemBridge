@@ -59,6 +59,6 @@ uv run membridge run -b all --smoke -u http://127.0.0.1:8002 -w 2
 
 ## 4. 离线验证边界（未在本测试套中声称已验证的内容）
 
-1. **真实付费外部 LLM API 准确率**：默认测试不访问真实 OpenAI/第三方模型接口；离线 Judge 通过行为与 Pydantic/正则解析测试，不能代替真实大模型在全量数据集上的分数。
-2. **外部真实 Memory Server（Mem0、LightMem、MemoryOS、SimpleMem、AMem 等）**：协议边界已由本地 HTTP 服务与 [`examples/memory_server.py`](../examples/memory_server.py) 验证，但上述外部系统的真实 Docker 服务行为与性能在本测试中未运行。
+1. **真实付费外部 LLM API 准确率**：默认 `pytest` 测试不访问真实 OpenAI/第三方模型接口；真实模型调用仅在 [Mem0 OSS 参考接入](../integrations/mem0/README.md) 的 12 题固定 `--smoke` 中完成端到端链路验证（见 [Mem0 调研记录](research/mem0-integration.md)），未执行全量 9,307 题真实实验。
+2. **其他外部真实 Memory Server（LightMem、MemoryOS、SimpleMem、AMem 等）**：协议边界已由本地 HTTP 服务与 [`examples/memory_server.py`](../examples/memory_server.py) 验证，Mem0 OSS 已通过真实容器 12 题 `--smoke` 链路检查；其余未接入记忆系统的真实容器行为与跨系统准确率对比均未运行。
 3. **大规模长上下文与生产负载压测**：并发测试关注 `Barrier` 重叠、并发上限与因果隔离正确性，不做千并发吞吐压测；真实实验的 API 成本与延迟依赖用户环境与模型服务。

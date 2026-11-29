@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ if _REPO_ROOT not in sys.path:
 from integrations.mem0.service import (  # noqa: E402
     Mem0BridgeService,
     Mem0WrapperSettings,
+    SQLiteSuccessStore,
 )
 from memory_benchmark.__main__ import main as cli_main  # noqa: E402
 from memory_benchmark.core import (  # noqa: E402
@@ -548,3 +550,94 @@ def test_mem0_wrapper_cross_key_concurrency_and_membridge_static_ingest_resume_e
             assert rc_suite == 0
     finally:
         svc.close()
+
+
+def test_mem0_wrapper_sqlite_synchronous_full_and_rollback_on_persist_failure(tmp_path: Path) -> None:
+    """校验 SQLite 启用 synchronous=FULL，以及成功登记异常时的事务回滚与明确 500 错误返回。"""
+    db_path = tmp_path / "mem0_state" / "ingest_state.db"
+    store = SQLiteSuccessStore(db_path)
+    try:
+        # SQLite PRAGMA synchronous=FULL 对应整数值 2
+        assert store._conn.execute("PRAGMA synchronous").fetchone() == (2,)
+
+        # 1. 模拟 SQLite 写入阶段失败：必须 rollback 且不残留未决事务
+        store._conn.execute(
+            """
+            CREATE TRIGGER abort_insert
+            BEFORE INSERT ON ingested_sessions
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated sqlite write failure');
+            END;
+            """
+        )
+        store._conn.commit()
+
+        backend = _FakeMem0Backend()
+        svc = Mem0BridgeService(
+            memory=backend,
+            settings=Mem0WrapperSettings(db_path=db_path, top_k=10, threshold=0.1),
+            store=store,
+        )
+        with _mem0_http_server(svc) as url:
+            provider = HttpMemoryProvider(base_url=url)
+            res = provider.ingest(
+                IngestRequest(
+                    isolation_key="rollback_iso",
+                    session=Session(
+                        session_id="s_fail_persist",
+                        turns=[Turn(turn_id="t1", speaker="user", content="Persisted check")],
+                    ),
+                )
+            )
+            assert not res.is_success
+            assert res.code == 500
+            assert "Failed to record ingest completion" in res.message
+            assert "simulated sqlite write failure" in res.message
+            assert store._conn.in_transaction is False
+            assert not store.contains("rollback_iso", "s_fail_persist")
+
+            # 移除触发器后同一连接可继续正常写入（未被损坏的事务锁死）
+            store._conn.execute("DROP TRIGGER abort_insert")
+            store._conn.commit()
+            res_ok = provider.ingest(
+                IngestRequest(
+                    isolation_key="rollback_iso",
+                    session=Session(
+                        session_id="s_fail_persist",
+                        turns=[Turn(turn_id="t1", speaker="user", content="Persisted check")],
+                    ),
+                )
+            )
+            assert res_ok.is_success
+            assert res_ok.message == "ok"
+            assert store.contains("rollback_iso", "s_fail_persist")
+
+        # 2. 模拟 commit 阶段异常：同样触发 rollback 并向上抛出
+        class _FailCommitConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self.inner = inner
+                self.rolled_back = False
+
+            def execute(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+                return self.inner.execute(*args, **kwargs)
+
+            def commit(self) -> None:
+                raise sqlite3.OperationalError("simulated disk full during commit")
+
+            def rollback(self) -> None:
+                self.rolled_back = True
+                self.inner.rollback()
+
+        wrapped_conn = _FailCommitConn(store._conn)
+        original_conn = store._conn
+        store._conn = wrapped_conn  # type: ignore[assignment]
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="simulated disk full during commit"):
+                store.mark_completed("rollback_iso", "s_fail_commit")
+            assert wrapped_conn.rolled_back is True
+            assert original_conn.in_transaction is False
+        finally:
+            store._conn = original_conn
+        assert not store.contains("rollback_iso", "s_fail_commit")
+    finally:
+        store.close()

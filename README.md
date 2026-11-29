@@ -202,7 +202,7 @@ Retrieves relevant memories based on the test query and isolation key. Returns p
 - Multi-process services must share consistent memory storage. The server's web framework, storage backend, and connection pool are implementation choices.
 - For staged execution, the integrator is responsible for preserving ingested memory.
 
-See [examples/memory_server.py](examples/memory_server.py) (minimal in-memory protocol stub) and [integrations/mem0/app.py](integrations/mem0/app.py) (Mem0 OSS 2.0.4 black-box HTTP wrapper reference), plus the [pipeline guide](docs/guide/pipeline-and-concurrency.md).
+See [examples/memory_server.py](examples/memory_server.py) (minimal in-memory protocol stub) and [integrations/mem0/README.md](integrations/mem0/README.md) (Mem0 OSS 2.0.4 + Qdrant standalone Docker reference integration; verified end-to-end on the 5-benchmark 12-question `--smoke` suite at `w=2` with `gpt-4o-mini` and `text-embedding-3-small` for pipeline connectivity only, not full-suite benchmark accuracy), plus the [pipeline guide](docs/guide/pipeline-and-concurrency.md).
 
 ## Download benchmark data
 

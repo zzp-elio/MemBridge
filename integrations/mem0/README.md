@@ -2,7 +2,7 @@
 
 本目录提供面向 **MemBridge** 标准 HTTP 契约的唯一参考记忆系统接入实现，基于锁定版本 `mem0ai==2.0.4`（`mem0ai[nlp]` + 预装 `en_core_web_sm`）与独立 `qdrant/qdrant:v1.15.3` 容器运行。
 
-> 当前验证边界说明：本目录下的 Wrapper 离线契约、独立 FastAPI 入口验证以及容器镜像构建与 `/health` 就绪检查已在本地零外部付费 API 条件下完成；真实 LLM 提取/Embedding 驱动的五基准 12 题 `--smoke` 需在后续任务授权后执行，当前不宣称已通过真实大模型评测。
+> 说明：本目录提供的离线契约测试与容器 `/health` 就绪检查不调用外部模型接口；执行写入或检索评测时，容器会向配置的 LLM 与 Embedding 端点发起真实 API 请求并产生对应调用成本，实际记忆效果取决于所选模型与数据集规模。
 
 ## 1. 目录结构
 
@@ -68,9 +68,9 @@ docker compose down -v
 - **显式静态恢复（`membridge ingest --resume`）边界**：SQLite 成功登记仅在 `memory.add()` 正常返回后执行，与 Qdrant 写入之间非跨存储原子事务；若某批次在 SDK 内部或进程中断时失败，不保证无部分写入副作用。仅在确认未完成批次可安全重放时，保留原记忆与成功记录并使用同一 `--run-id` 执行 `membridge ingest --resume`；若不确定状态干净，请更换新 `--run-id` 或先重置对应测试环境。
 - **可观测性提示**：`mem0ai==2.0.4` 在 `infer=True` 时可能捕获部分内部 LLM 异常并输出到日志而非向外抛错；出现合法空记忆偏高时可通过 `docker compose logs mem0` 排查。
 
-## 5. 对接 MemBridge 运行示例（需另行授权真实 API）
+## 5. 对接 MemBridge 运行示例
 
-在确认已填入真实密钥并明确批准 API 调用预算后，可在仓库根目录执行固定五基准冒烟：
+在确认已于 `integrations/mem0/.env` 与根目录 `.env` 中配置好模型和密钥、且 `http://127.0.0.1:8002/health` 返回就绪状态后，可先执行固定五基准 12 题 `--smoke` 检查端到端连通性（将调用真实的提取、Embedding、答题和裁判模型）：
 
 ```bash
 uv run membridge run \
@@ -81,3 +81,5 @@ uv run membridge run \
   --server-version 2.0.4-oss \
   -w 2
 ```
+
+完整单基准、分阶段（`ingest` / `ingest --resume` / `query` / `eval`）及融合报告用法请参考 [项目中文文档](../../README_zh.md)。

@@ -202,7 +202,7 @@ uv run membridge run \
 - 若使用多进程服务，需保证各进程访问一致的记忆存储。具体 Web 框架、存储和连接池由接入方选择。
 - 分阶段执行时，接入方负责保留已写入的记忆状态。
 
-参考实现：[examples/memory_server.py](examples/memory_server.py)（最小内存回显协议参考）与 [integrations/mem0/app.py](integrations/mem0/app.py)（Mem0 OSS 2.0.4 黑盒 HTTP Wrapper 参考）。详细时序见 [技术指南](docs/guide/pipeline-and-concurrency.md)。
+参考实现：[examples/memory_server.py](examples/memory_server.py)（最小内存回显协议参考）与 [integrations/mem0/README.md](integrations/mem0/README.md)（Mem0 OSS 2.0.4 + Qdrant 独立 Docker 参考接入；已通过 `gpt-4o-mini` / `text-embedding-3-small` 1536 维、`-w 2` 并发下的 5 基准 12 题端到端 `--smoke` 链路验证，仅用于链路校验，不代表全量数据集准确率）。详细时序见 [技术指南](docs/guide/pipeline-and-concurrency.md)。
 
 ## 下载评测数据
 
