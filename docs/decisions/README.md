@@ -4,3 +4,4 @@
 
 - [001 重构业务契约](001-refactor-contract.md)：本轮重构的统一依据。
 - [002 评测协议忠实性与实验复用边界](002-evaluation-fidelity-and-reuse.md)：独立审查后的用户决定，补充 001。
+- [003 Mem0 最小接入与静态 Ingest 重发恢复](003-mem0-and-ingest-replay.md)：用户确认的接入范围及显式重发边界，补充 001、002。
