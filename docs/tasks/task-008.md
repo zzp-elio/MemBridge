@@ -1,0 +1,56 @@
+---
+id: task-008
+title: 授权真实端到端冒烟与开源发布收口
+status: todo
+depends_on: [task-007]
+created: 2026-11-29
+---
+
+开始前先读 AGENTS.md 和 STATE.md。
+
+## 为什么做
+
+在完成离线契约测试与容器部署封装后，仍需在用户明确授权真实 API 开销的前提下，用真实的 Mem0 Docker 容器（真实 LLM 记忆提取 + 真实 Embedding + 真实 Qdrant）与真实的 Answer/Judge LLM 跑通一次完整的五基准 12 题 `--smoke`，验证全链路端到端无协议、并发或持久化故障，并据此完成开源发布的文档收口与最终审查准备。
+
+## 参考的 OSS 实现
+
+- 已冻结交付边界（[STATE.md](../../STATE.md)）与固定 `--smoke` 清单（[docs/testing.md](../testing.md)）。
+- 仓库 `integrations/mem0/README.md`、`README.md`、`README_zh.md`。
+
+## 如何做（技术实现）
+
+1. **前置授权门禁（必须满足后才发起付费调用）**：
+   - 开始真实容器评测前，向用户确认 `.env` 中实际使用的模型（Mem0 提取模型、Embedding 模型、Answer/Judge LLM）、预计 API 调用预算（5 基准 12 题冒烟约 12 Answer + 13 JSON Judge + BEAM `event_ordering` 对齐调用 + 14 个 Session 的 Mem0 提取/Embedding 调用）并获得明确授权。
+2. **真实端到端 5 基准 12 题 `--smoke` 验证**：
+   - 启动 `integrations/mem0/docker-compose.yml`（清零或使用全新 `run-id` 与持久化卷）。
+   - 执行真实冒烟：
+     `uv run membridge run -b all --smoke -u http://127.0.0.1:8002 --method-name mem0 --method-version 2.0.4-oss -w 2 --run-id <verified_smoke_run_id>`
+   - 检查输出产物与终端报告：
+     - 确认 LoCoMo、LongMemEval、BEAM（逐条 rubric 与 `event_ordering_metrics`）、MemBench、HaluMem（严格 `after_session_id` 交错）全部写入、检索、答题、评分与落盘；
+     - 允许存在合法错答、合法空记忆或 `UNDECIDABLE`，但不允许未察觉的 HTTP 错误、协议解析失败、SILENT `JUDGE_ERROR` 或异常 `event_ordering_error_count`；
+     - 验证产物不泄露 `.env` 密钥，`manifest.json` 正确标记 `is_smoke=true`、`formal_eligible=false`，且该实验目录不会被提交到 Git。
+3. **发布收口与文档同步**：
+   - 在 `docs/research/mem0-integration.md` 与本卡备注如实记录脱敏后的真实冒烟摘要（使用模型、版本号、并发 `w=2`、总耗时、可观测 token/延迟摘要、失败/限制项，不以分数高低作为优劣结论）。
+   - 更新 `README.md`、`README_zh.md` 与 `docs/testing.md`，补充指向 `integrations/mem0/` 的真实参考接入入口与脱敏后的真实验证边界说明。
+   - 执行末卡全量离线回归：`uv sync --group dev`、`uv lock --check`、`uv run pytest -v`、`uv run python scripts/check_tasks.py`、`git diff --check`，确保所有代码与文档无过期链接、无敏感信息、工作树干净可控。
+
+## 要创建或修改的文件
+
+- `docs/research/mem0-integration.md`、`docs/testing.md`
+- `README.md`、`README_zh.md`
+- `STATE.md`、本卡
+
+## 验收标准
+
+- [ ] 已获用户明确授权才执行真实 API 冒烟，并在独立卷/新 `run-id` 下完成 `run -b all --smoke`。
+- [ ] 核实 5 基准 12 题全链路 `manifest.json`、逐题产物、BEAM rubric/`event_ordering_metrics`、HaluMem 交错、效率指标及诊断聚合报告均真实完整且无密钥泄露。
+- [ ] 中英文 README、测试说明与调研记录如实反映 `integrations/mem0/` 用法、真实冒烟配置及未验证范围（明确未做全量 9,307 题或跨系统排行榜）。
+- [ ] 全量离线回归 `uv run pytest -v`、`uv run python scripts/check_tasks.py` 与 `git diff --check` 通过。
+
+## 不要做的事
+
+未经用户再次明确授权不执行真实付费 API 调用；不执行 9,307 题全量基准实验；不将真实输出目录 `outputs/`、`integrations/mem0/data/` 或 `.env` 纳入 Git；不未经用户指示执行 `git push` 或打 Release tag。
+
+## 备注
+
+- 本卡当前为 `todo` 规划态，依赖 `task-007` 完成及用户对真实付费调用的显式授权。

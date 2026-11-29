@@ -186,6 +186,57 @@ def test_missing_prediction_and_undecidable_denominator_integrity(tmp_path: Path
     assert stats["overall_score"] == summary_u.mean_score
 
 
+def test_beam_event_ordering_alignment_error_propagates_to_summary_and_provisional(tmp_path: Path) -> None:
+    """BEAM event_ordering 对齐失败不篡改 rubric 主分，但必须标 provisional 并暴露错误计数。"""
+    beam_ds = Dataset(
+        dataset_name="beam",
+        conversations=[
+            Conversation(
+                conversation_id="bc1",
+                sessions=[Session(session_id="s1", turns=[Turn("t1", "user", "First A then B")])],
+                questions=[
+                    Question(
+                        question_id="b_eo",
+                        conversation_id="bc1",
+                        text="Order the events",
+                        category="event_ordering",
+                        capability=UnifiedCapability.TEMPORAL,
+                    )
+                ],
+                gold_answers={
+                    "b_eo": GoldAnswerInfo(
+                        question_id="b_eo",
+                        answer="A\nB",
+                        metadata={"rubric": ["Includes A", "Includes B"]},
+                    )
+                },
+            )
+        ],
+    )
+    run_ctx = RunContext.create("beam-eo-err", "beam", "mock", "fake", tmp_path / "outputs")
+    run_predictions(
+        beam_ds,
+        MockMemoryProvider(),
+        run_ctx,
+        answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A\nB")),
+    )
+    ev = create_evaluator(
+        "llm_judge",
+        benchmark_name="beam",
+        completion_fn=lambda **_: '{"score": 1.0, "reason": "ok"}',
+        equivalence_fn=lambda **_: (_ for _ in ()).throw(RuntimeError("equiv backend timeout")),
+    )
+    eval_summary = run_artifact_evaluation(run_ctx.run_dir, ev, expected_benchmark="beam")
+    assert eval_summary.mean_score == pytest.approx(1.0)
+    assert eval_summary.judge_error_count == 0
+    assert eval_summary.event_ordering_error_count == 1
+    assert eval_summary.provisional is True
+    saved_summary = json.loads(Path(eval_summary.summary_path).read_text(encoding="utf-8"))
+    assert saved_summary["provisional"] is True
+    assert saved_summary["event_ordering_error_count"] == 1
+    assert saved_summary["event_ordering_metrics"]["error_count"] == 1
+
+
 def test_static_run_matches_staged_ingest_query_eval_semantics(tmp_path: Path) -> None:
     provider_full = create_provider("mock", config={"context_by_query": {"What is Alice's dog named?": "Mango"}})
     ctx_full = RunContext.create("shared-key", "locomo", "mock", "fake", tmp_path / "full")

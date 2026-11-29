@@ -71,7 +71,16 @@ def build_native_report(
         or int(manifest.get("failed_conversations") or 0) > 0
         or int(stats["missing_prediction_count"]) > 0
     )
-    provisional = bool(stats["provisional"] or incomplete or is_smoke or is_mock or truncated)
+    eo_summary = eval_summary.get("event_ordering_metrics") or _build_event_ordering_summary(score_records)
+    eo_error_count = int((eo_summary or {}).get("error_count") or 0) if isinstance(eo_summary, dict) else 0
+    provisional = bool(
+        stats["provisional"]
+        or incomplete
+        or is_smoke
+        or is_mock
+        or truncated
+        or eo_error_count > 0
+    )
 
     scores: dict[str, Any] = {
         "overall_score": stats["overall_score"],
@@ -98,7 +107,6 @@ def build_native_report(
         if abs_records:
             scores["abstention_accuracy"] = calculate_score_statistics(abs_records)["overall_score"]
 
-    eo_summary = eval_summary.get("event_ordering_metrics") or _build_event_ordering_summary(score_records)
     if isinstance(eo_summary, dict):
         scores["event_ordering_metrics"] = eo_summary
 
@@ -106,6 +114,19 @@ def build_native_report(
     answer_usage = _aggregate_answer_usage(pred_rows)
     if answer_usage:
         efficiency["answer_llm_usage"] = answer_usage
+
+    question_counts: dict[str, Any] = {
+        "expected_questions": manifest.get("expected_questions", len(public_rows) or len(score_records)),
+        "completed_questions": manifest.get("completed_questions", len(pred_rows)),
+        "scored_questions": stats["scored_questions"],
+        "missing_prediction_count": stats["missing_prediction_count"],
+        "undecidable_count": stats["undecidable_count"],
+        "judge_error_count": stats["judge_error_count"],
+        "completion_rate": eval_summary.get("completion_rate"),
+        "scoring_coverage": stats["scoring_coverage"],
+    }
+    if isinstance(eo_summary, dict) or eo_error_count > 0:
+        question_counts["event_ordering_error_count"] = eo_error_count
 
     report: dict[str, Any] = {
         "report_type": "native",
@@ -122,16 +143,7 @@ def build_native_report(
         "formal_eligible": not provisional,
         "official_scope_note": scope_note,
         "memory_server": dict(manifest.get("memory_server") or {}),
-        "question_counts": {
-            "expected_questions": manifest.get("expected_questions", len(public_rows) or len(score_records)),
-            "completed_questions": manifest.get("completed_questions", len(pred_rows)),
-            "scored_questions": stats["scored_questions"],
-            "missing_prediction_count": stats["missing_prediction_count"],
-            "undecidable_count": stats["undecidable_count"],
-            "judge_error_count": stats["judge_error_count"],
-            "completion_rate": eval_summary.get("completion_rate"),
-            "scoring_coverage": stats["scoring_coverage"],
-        },
+        "question_counts": question_counts,
         "scores": scores,
         "native_category_breakdown": native_breakdown,
         "efficiency_metrics": efficiency,

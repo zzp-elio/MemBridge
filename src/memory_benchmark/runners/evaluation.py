@@ -50,6 +50,7 @@ class EvaluationRunSummary:
     scorable_mean_score: float | None = None
     human_review_count: int = 0
     judge_error_count: int = 0
+    event_ordering_error_count: int = 0
     undecidable_count: int = 0
     scored_questions: int = 0
     scoring_coverage: float | None = None
@@ -223,6 +224,9 @@ def run_artifact_evaluation(
     summary_path = paths.metric_summary_path(resolved_metric_name)
     stats = calculate_score_statistics(score_records)
     correct_count = stats["correct_count"]
+    eo_summary = _build_event_ordering_summary(score_records)
+    eo_error_count = int((eo_summary or {}).get("error_count") or 0)
+    is_provisional = bool(stats["provisional"] or eo_error_count > 0)
 
     summary = EvaluationRunSummary(
         run_id=run_id,
@@ -244,10 +248,11 @@ def run_artifact_evaluation(
         scorable_mean_score=stats["conditional_score"],
         human_review_count=int(stats["undecidable_count"]) + int(stats["judge_error_count"]),
         judge_error_count=int(stats["judge_error_count"]),
+        event_ordering_error_count=eo_error_count,
         undecidable_count=int(stats["undecidable_count"]),
         scored_questions=int(stats["scored_questions"]),
         scoring_coverage=stats["scoring_coverage"],
-        provisional=bool(stats["provisional"]),
+        provisional=is_provisional,
     )
     summary_dict = summary.to_dict()
     prediction_sha256 = file_sha256(paths.method_predictions_path)
@@ -265,7 +270,6 @@ def run_artifact_evaluation(
         category_breakdown = _build_category_breakdown(score_records, categories)
         if category_breakdown:
             summary_dict["category_breakdown"] = category_breakdown
-    eo_summary = _build_event_ordering_summary(score_records)
     if eo_summary is not None:
         summary_dict["event_ordering_metrics"] = eo_summary
 
@@ -281,6 +285,8 @@ def run_artifact_evaluation(
         "evaluation_protocol": eval_protocol,
         "summary_path": str(summary_path.resolve()),
         "provisional": bool(summary.provisional),
+        "judge_error_count": int(summary.judge_error_count),
+        "event_ordering_error_count": int(summary.event_ordering_error_count),
     }
     stages["eval"] = eval_stages
     manifest["stages"] = stages

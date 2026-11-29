@@ -95,6 +95,7 @@ def _local_smoke_http_env(
     answer_text: str = "B",
     judge_payload: str = '{"reason": "evaluated cleanly", "verdict": "CORRECT"}',
     equiv_payload: str = "NO",
+    equiv_status: int = 200,
 ) -> Iterator[tuple[str, str, dict[str, int]]]:
     """同时拉起本地 ThreadingHTTP Memory Server 与本地 OpenAI /v1/chat/completions 测试服务。"""
     lock = threading.Lock()
@@ -155,6 +156,14 @@ def _local_smoke_http_env(
                     content = judge_payload
                 elif is_equiv_judge:
                     counts["judge_equiv"] += 1
+                    if equiv_status != 200:
+                        err_raw = json.dumps({"error": {"message": "equiv endpoint error"}}).encode("utf-8")
+                        self.send_response(equiv_status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_raw)))
+                        self.end_headers()
+                        self.wfile.write(err_raw)
+                        return
                     content = equiv_payload
                 else:
                     counts["answer_llm"] += 1
@@ -292,6 +301,32 @@ def test_smoke_tolerates_wrong_empty_and_undecidable_but_fails_protocol_and_judg
         ["run", "-b", "locomo", "--smoke", "-m", "mock", "--mock-llm", "--metrics", "f1", "--run-id", "smoke_undecidable", "--project-root", str(tmp_path)]
     )
     assert rc_dup == 2
+
+    # 5. BEAM event_ordering 等价对齐调用失败 -> 记录错误、标 provisional 并返回非零退出码
+    monkeypatch.setattr("memory_benchmark.evaluators.llm_judge.time.sleep", lambda *_: None)
+    with _local_smoke_http_env(
+        memory_mode="echo",
+        answer_text="Event A happened first",
+        judge_payload='{"score": 1.0, "reason": "rubric ok"}',
+        equiv_status=500,
+    ) as (mem_url, llm_url, _):
+        monkeypatch.setenv("API_KEY", "sk-local-test")
+        monkeypatch.setenv("BASE_URL", llm_url)
+        rc_eo = cli_main(
+            ["run", "-b", "beam", "--smoke", "-u", mem_url, "--run-id", "smoke_beam_eo_err", "--project-root", str(tmp_path)]
+        )
+    assert rc_eo == 1
+    assert "event_ordering alignment" in capsys.readouterr().err
+    eo_run_dir = tmp_path / "outputs" / "smoke_beam_eo_err"
+    eo_summary = json.loads((eo_run_dir / "summaries" / "summary.llm_judge.json").read_text(encoding="utf-8"))
+    assert eo_summary["provisional"] is True
+    assert eo_summary["event_ordering_error_count"] == 1
+    assert eo_summary["event_ordering_metrics"]["error_count"] == 1
+    assert eo_summary["mean_score"] == pytest.approx(1.0)
+    eo_native = json.loads((eo_run_dir / "summaries" / "native_report.llm_judge.json").read_text(encoding="utf-8"))
+    assert eo_native["provisional"] is True
+    assert eo_native["formal_eligible"] is False
+    assert eo_native["question_counts"]["event_ordering_error_count"] == 1
 
 
 def test_documentation_links_and_paths_never_drift() -> None:

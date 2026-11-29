@@ -439,7 +439,10 @@ def _handle_answer(args: argparse.Namespace, app_cfg: AppConfig) -> int:
 
 
 def _judge_error_count(eval_summaries: list[dict[str, Any]]) -> int:
-    return sum(int(item.get("judge_error_count") or 0) for item in eval_summaries)
+    return sum(
+        int(item.get("judge_error_count") or 0) + int(item.get("event_ordering_error_count") or 0)
+        for item in eval_summaries
+    )
 
 
 def _warn_undecidable_if_any(eval_summaries: list[dict[str, Any]]) -> None:
@@ -447,6 +450,13 @@ def _warn_undecidable_if_any(eval_summaries: list[dict[str, Any]]) -> None:
     if undecidable > 0:
         print(
             f"Notice: {undecidable} question(s) routed to UNDECIDABLE (human review needed; excluded from scorable mean).",
+            file=sys.stderr,
+        )
+    eo_errors = sum(int(item.get("event_ordering_error_count") or 0) for item in eval_summaries)
+    if eo_errors > 0:
+        print(
+            f"Notice: {eo_errors} BEAM event_ordering alignment call(s) failed "
+            "(recorded in details.event_ordering_metrics.status='error' and marked provisional).",
             file=sys.stderr,
         )
 

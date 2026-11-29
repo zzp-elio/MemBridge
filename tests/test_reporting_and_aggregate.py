@@ -74,6 +74,7 @@ def _write_synthetic_formal_run(
     tamper_disk_predictions: bool = False,
     drop_prompts: bool = False,
     tamper_public_question_sha: bool = False,
+    event_ordering_error: bool = False,
     missing_predictions_count: int = 0,
 ) -> Path:
     """构造合规合成单基准产物（零外部 API），用于验证融合均分、协议兼容与拒绝不合规输入。"""
@@ -163,13 +164,19 @@ def _write_synthetic_formal_run(
                     details["needs_human_review"] = True
                     details["exclude_from_scorable_mean"] = True
             if bench_name == "beam" and category == "event_ordering":
-                details["event_ordering_metrics"] = {
-                    "precision": 1.0,
-                    "recall": 0.5,
-                    "f1": 2.0 / 3.0,
-                    "tau_norm": 1.0,
-                    "final_score": 2.0 / 3.0,
-                }
+                if event_ordering_error:
+                    details["event_ordering_metrics"] = {
+                        "status": "error",
+                        "error_message": "simulated alignment failure",
+                    }
+                else:
+                    details["event_ordering_metrics"] = {
+                        "precision": 1.0,
+                        "recall": 0.5,
+                        "f1": 2.0 / 3.0,
+                        "tau_norm": 1.0,
+                        "final_score": 2.0 / 3.0,
+                    }
             is_correct = None if tag in {"UNDECIDABLE", "JUDGE_ERROR"} else (score >= 1.0)
 
         score_rows.append(
@@ -677,6 +684,7 @@ def test_fusion_micro_average_math_unequal_counts_and_six_capability_filter(tmp_
         ("locomo", {"tamper_disk_predictions": True}, "stale"),
         ("locomo", {"drop_prompts": True}, "answer_prompts"),
         ("locomo", {"tamper_public_question_sha": True}, "public_questions.jsonl SHA-256"),
+        ("beam", {"event_ordering_error": True}, "event_ordering alignment"),
     ],
 )
 def test_formal_aggregate_rejects_incompatible_inputs(
@@ -760,8 +768,25 @@ def test_native_reports_exclude_six_capabilities_and_surface_official_metrics(tm
     )
     beam_native = build_native_report(beam_dir, metric_name="llm_judge")
     assert "six_capability_breakdown" not in beam_native
+    assert beam_native["provisional"] is False
+    assert beam_native["question_counts"]["event_ordering_error_count"] == 0
     assert beam_native["scores"]["overall_score"] == pytest.approx(0.75)
     eo = beam_native["scores"]["event_ordering_metrics"]
     assert eo["evaluated_questions"] == 1
     assert eo["mean_tau_norm"] == pytest.approx(1.0)
     assert eo["mean_f1"] == pytest.approx(2.0 / 3.0)
+
+    beam_err_dir = _write_synthetic_formal_run(
+        tmp_path / "eo_err",
+        "beam",
+        [
+            ("b1", "event_ordering", "temporal", 0.5, "PARTIAL"),
+            ("b2", "information_extraction", "fact_recall", 1.0, "CORRECT"),
+        ],
+        event_ordering_error=True,
+    )
+    beam_err_native = build_native_report(beam_err_dir, metric_name="llm_judge")
+    assert beam_err_native["provisional"] is True
+    assert beam_err_native["formal_eligible"] is False
+    assert beam_err_native["question_counts"]["event_ordering_error_count"] == 1
+    assert beam_err_native["scores"]["event_ordering_metrics"]["error_count"] == 1

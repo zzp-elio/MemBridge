@@ -473,6 +473,23 @@ def _load_and_validate_single_run(
             f"or JUDGE_ERROR ({live_stats['judge_error_count']}) verdicts"
         )
 
+    live_eo_errors = sum(
+        1
+        for rec in score_records
+        if isinstance(rec.get("details"), dict)
+        and isinstance(rec["details"].get("event_ordering_metrics"), dict)
+        and rec["details"]["event_ordering_metrics"].get("status") == "error"
+    )
+    summary_eo_errors = max(
+        int(eval_summary.get("event_ordering_error_count") or 0),
+        int(((eval_summary.get("event_ordering_metrics") or {}).get("error_count")) or 0),
+    )
+    if live_eo_errors > 0 or summary_eo_errors > 0:
+        issues.append(
+            f"{bench_name}: contains event_ordering alignment error(s) "
+            f"(error_count={max(live_eo_errors, summary_eo_errors)})"
+        )
+
     if paths.method_predictions_path.is_file():
         actual_pred_sha = file_sha256(paths.method_predictions_path)
         manifest_pred_sha = manifest.get("prediction_file_sha256")
