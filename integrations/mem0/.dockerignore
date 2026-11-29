@@ -1,0 +1,12 @@
+# 防止私有凭据、运行期持久化数据、虚拟环境与缓存进入 Mem0 Docker 构建上下文
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-*
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

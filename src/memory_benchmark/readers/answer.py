@@ -61,12 +61,6 @@ def _plain_usage(usage: Any) -> dict[str, Any] | None:
     return None
 
 
-def _format_options_text(options: dict[str, str] | None) -> str:
-    if not options:
-        return ""
-    return "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
-
-
 @dataclass
 class FrameworkAnswerReader:
     """基于配置化 `PromptProperties` 的统一回答生成器。"""

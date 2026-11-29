@@ -9,7 +9,6 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
-import time
 from typing import Any, Iterator
 
 import pytest
@@ -641,3 +640,38 @@ def test_mem0_wrapper_sqlite_synchronous_full_and_rollback_on_persist_failure(tm
         assert not store.contains("rollback_iso", "s_fail_commit")
     finally:
         store.close()
+
+
+def test_locomo_smoke_session_time_reaches_http_payload_and_mem0_messages(tmp_path: Path) -> None:
+    """离线链路捕获：smoke_locomo_b 原生 session_1_date_time 确实经过 HTTP /ingest 与 Wrapper 拼入时间前缀。"""
+    from memory_benchmark.benchmark_adapters import LoCoMoAdapter, smoke_fixtures_root
+
+    ds = LoCoMoAdapter(smoke_fixtures_root()).load()
+    locomo_b = next(c for c in ds.conversations if c.conversation_id == "smoke_locomo_b")
+    assert locomo_b.sessions[0].session_time == "10:00 am on 3 June, 2023"
+
+    mem = _FakeMem0Backend()
+    svc = Mem0BridgeService(
+        memory=mem,
+        settings=Mem0WrapperSettings(db_path=tmp_path / "cap_state.db"),
+    )
+    captured_http_bodies: list[dict[str, Any]] = []
+    try:
+        def _capture_transport(url: str, payload: dict[str, Any], timeout: float | None) -> dict[str, Any]:
+            assert url.endswith("/ingest")
+            captured_http_bodies.append(payload)
+            return svc.handle_ingest(payload)[1]
+
+        provider = HttpMemoryProvider("http://127.0.0.1:8002", transport=_capture_transport)
+        res = provider.ingest(IngestRequest(isolation_key="cap_smoke_locomo_b", session=locomo_b.sessions[0]))
+        assert res.is_success
+    finally:
+        svc.close()
+
+    assert len(captured_http_bodies) == 1
+    assert captured_http_bodies[0]["session"]["session_time"] == "10:00 am on 3 June, 2023"
+    assert len(mem.add_calls) == 1
+    assert mem.add_calls[0]["messages"][0] == {
+        "role": "user",
+        "content": "[10:00 am on 3 June, 2023] Bob: I moved to Seattle yesterday to start my new engineering job.",
+    }

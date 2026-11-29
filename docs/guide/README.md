@@ -5,8 +5,9 @@
 ## 阅读导航
 
 1. [数据模型与 HTTP 黑盒协议](data-and-protocol.md) — 原生数据如何保留全量题型、公开输入与评分依据分离、`speaker`/时间锚点规则、HTTP 白名单与幂等/重试边界。
-2. [执行流水线、流式因果与并发调度](pipeline-and-concurrency.md) — 静态 vs 流式调度、`ThreadPoolExecutor` 与单写方落盘边界、Answer 上下文限制与 Dual-Schema Judge。
+2. [执行流水线、流式因果与并发调度](pipeline-and-concurrency.md) — 静态 vs 流式调度、`ThreadPoolExecutor` 与单写方落盘边界、Answer 上下文限制、Dual-Schema Judge 与 `stderr` 实时进度。
 3. [实验产物、兼容性校验与双模式统计](experiments-and-reporting.md) — 分层配置快照、离线 `answer`/`eval`、原生报告 vs 6 类全题池 micro average 与兼容性校验。
+4. [CLI 参数、HTTP 协议与实验产物参考](cli-and-artifacts.md) — 完整 HTTP 请求/响应 JSON 示例、`outputs/<run_id>/` 目录布局、终端日志规范与 CLI 参数总表。
 
 ## 系统全貌（实际源码结构）
 

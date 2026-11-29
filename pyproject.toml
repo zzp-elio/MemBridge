@@ -16,7 +16,6 @@ dependencies = [
 
 [project.scripts]
 membridge = "memory_benchmark.__main__:main"
-memory-benchmark = "memory_benchmark.__main__:main"
 
 [build-system]
 requires = ["setuptools"]

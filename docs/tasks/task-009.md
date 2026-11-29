@@ -1,7 +1,7 @@
 ---
 id: task-009
 title: 开源交付体检、终端实时进度与 README 优化
-status: todo
+status: done
 depends_on: [task-008]
 created: 2026-11-29
 ---
@@ -59,11 +59,11 @@ created: 2026-11-29
 
 ## 验收标准
 
-- [ ] 已检查全仓库结构、代码引用、依赖、配置、安装、Docker、CI、数据出处/许可与敏感信息；清理有证据，不改变已确认业务语义。
-- [ ] 终端运行中实时显示真实进度、耗时、实际 worker 和故障，单/五基准及适用阶段均正常；非 TTY 降级，stdout JSON 不被污染，异常/中断正常收尾。
-- [ ] run.log 与 events.jsonl 实际记录关键事件，重试可定位，无重复失败事件和明文密钥；离线测试覆盖关键行为，已有 5 基准 12 题 smoke 与静态恢复回归通过。
-- [ ] 中英文 README 面向外部用户、图文清晰、常用命令可复制、详细参考可达、无虚构成绩；提供实际脱敏终端截图并标注运行类型；修正 LoCoMo 时间归因和过时 STATE 表述。
-- [ ] 干净环境安装及 CLI 入口检查、`uv sync --group dev`、`uv lock --check`、`uv run pytest -v`、独立 Mem0 FastAPI 契约测试、`uv run python scripts/check_tasks.py`、`git diff --check` 通过；Docker 上下文改动后验证无付费 API 的构建/就绪（若环境阻塞如实记录）。汇报实际结果、跳过项、修改清单与限制。
+- [x] 已检查全仓库结构、代码引用、依赖、配置、安装、Docker、CI、数据出处/许可与敏感信息；清理有证据，不改变已确认业务语义。
+- [x] 终端运行中实时显示真实进度、耗时、实际 worker 和故障，单/五基准及适用阶段均正常；非 TTY 降级，stdout JSON 不被污染，异常/中断正常收尾。
+- [x] run.log 与 events.jsonl 实际记录关键事件，重试可定位，无重复失败事件和明文密钥；离线测试覆盖关键行为，已有 5 基准 12 题 smoke 与静态恢复回归通过。
+- [x] 中英文 README 面向外部用户、图文清晰、常用命令可复制、详细参考可达、无虚构成绩；提供实际脱敏终端截图并标注运行类型；修正 LoCoMo 时间归因和过时 STATE 表述。
+- [x] 干净环境安装及 CLI 入口检查、`uv sync --group dev`、`uv lock --check`、`uv run pytest -v`、独立 Mem0 FastAPI 契约测试、`uv run python scripts/check_tasks.py`、`git diff --check` 通过；Docker 上下文改动后验证无付费 API 的构建/就绪（若环境阻塞如实记录）。汇报实际结果、跳过项、修改清单与限制。
 
 ## 不要做的事
 
@@ -72,4 +72,15 @@ created: 2026-11-29
 ## 备注
 
 - 2026-11-29：用户已明确授权本卡全部实施，可直接认领，无需逐项等待批准。日志实时进度是本卡必要功能，而非可选美化。基线提交 `5c23356`；独立审查确认 CI 70 passed / 1 skipped（本地完整数据缺失），真实 smoke 结果来自 task-008 本地实测记录。
-- 完成后更新 STATE 与本卡，提供验收报告及实际截图位置，交 ChatGPT 最终独立审查；提交/推送仍按用户指示。
+- 2026-11-29 收尾与验收记录：
+  1. **清理与重构清单**：
+     - 零引用删除：`src/memory_benchmark/utils/logger.py`（`get_logger`/`setup_root_logger`）及 `utils/__init__.py` 导出；`src/memory_benchmark/storage/artifacts.py`（`dataset_to_public_question_records`/`dataset_to_private_label_records`）及 `storage/__init__.py` 导出；`core/entities.py::EvaluationResult`；`core/exceptions.py::{UnknownBenchmarkError,AdapterAlreadyRegisteredError}`；`core/__init__.py` 未使用重导出 `deep_merge`（补 `BenchmarkProfile`）；`benchmark_adapters/base.py::sorted_json_files`；`benchmark_adapters/locomo.py::_evidence_to_list`；`benchmark_adapters/longmemeval.py::LONGMEMEVAL_SOURCE_PATH`；`readers/answer.py::_format_options_text`；`evaluators/__init__.py::list_metrics`；`runners/prediction.py::PredictionRunSummary.failed_count`；`runners/evaluation.py::{_excluded_from_mean,_is_judge_error,_needs_human_review,_mean_score}`；清理过时 JPEG 资源 `assets/architecture.png` 与 `assets/architecture_en.png`；清理测试未用导入（`test_mem0_integration_wrapper.py`、`test_provider_protocol.py`）。
+     - 入口与版本唯一来源：移除旧脚本别名 `memory-benchmark`（`pyproject.toml` 保留 `membridge`），`src/memory_benchmark/__init__.py` 通过 `importlib.metadata.version("membridge")` + `pyproject.toml` 回退统一为 `0.2.0`（含 `tests/test_config.py::test_package_version_matches_pyproject`）；修正 `__main__.py` 过时 docstring。
+     - 工具与构建上下文：更新 `scripts/prepare_hf_dataset_bundle.py` 的仓库链接、基准范围及上游许可声明（未上传 HF，未改动本地真实数据集）；新增 `integrations/mem0/.dockerignore`，验证 `docker compose -f integrations/mem0/docker-compose.yml config --quiet` 与无密钥上下文 Docker 构建就绪（`transferring context: 93B`、`mem0ai==2.0.4`）。
+     - LoCoMo 时间归因核查：`fixtures/smoke/data/locomo/locomo10.json` 中 `smoke_locomo_b` 存在 `session_1_date_time: "10:00 am on 3 June, 2023"`，由 `test_mem0_integration_wrapper.py::test_locomo_smoke_session_time_reaches_http_payload_and_mem0_messages` 离线实测证实 HTTP 与 Wrapper 均正确传递；区分“真实冒烟未落盘 `/ingest` 原始请求体”与“离线请求核查结论”，同步更正 `docs/research/mem0-integration.md`。
+     - 保留与许可核查：`ImageRef`、Rich 依赖、全部 5 个 Adapter、10 个随包 smoke fixtures 均验证在用；`third_party/benchmarks/` 核查 LoCoMo (`CC BY-NC 4.0`)、LongMemEval (`MIT`)、BEAM (`MIT`)、MemBench（代码徽章 `MIT`，数据集再分发条款未独立核实）、HaluMem (`CC-BY-NC-ND 4.0`)；跟踪与 Git 历史扫描无 `.env`/`*.db`/`outputs/` 或硬编码凭据泄露。
+  2. **终端进度、日志与视觉展示**：
+     - 完善 `utils/run_logger.py`、`core/provider_protocol.py`、`evaluators/llm_judge.py`、`runners/{prediction,evaluation}.py`、`__main__.py` 及新增 `tests/test_progress_and_logging.py`：`stderr` Rich TTY 动态进度条 + 非 TTY 纯文本节流降级、`stdout` 纯 JSON 隔离、修复 `conversation_failed` 重复写入、去除 `evaluation.py` `stdout` `print()`、记录 HTTP/Judge 重试与脱敏边界。
+     - 制作并视觉预览 `assets/architecture.svg`、`assets/execution-concurrency.svg`，并由本地 echo HTTP + Stub OpenAI 真实跑通 `membridge run -b all --smoke -w 2` 截取脱敏 SVG 终端图 [`assets/terminal-progress-smoke.svg`](../../assets/terminal-progress-smoke.svg)（明确标注离线 mock `0.0000` 诊断）。
+     - 精简重构中英文 `README.md` / `README_zh.md`，沉淀 [`docs/guide/cli-and-artifacts.md`](../guide/cli-and-artifacts.md)，同步更新 `docs/architecture.md`、`docs/testing.md`、`docs/guide/`、`docs/research/benchmark-protocols.md` 与 `STATE.md`。
+  3. **未验证与限制边界**：未调用新的付费 API；未运行全量 9,307 题真实实验；`uv sync --locked` 干净检出验证（`--help`、`__version__ == 0.2.0`、`--print-config`、仓库内外 `--smoke`、`wheel` 内含全部 10 个 smoke fixture）全部离线通过；待用户交由 ChatGPT 最终独立审查并决定提交/发布。

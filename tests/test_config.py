@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import tomllib
 
 import pytest
 
+import memory_benchmark
 from memory_benchmark.__main__ import main as cli_main
 from memory_benchmark.core import (
     LLMProperties,
@@ -83,3 +86,9 @@ def test_api_key_redaction_and_print_config_cli(capsys: pytest.CaptureFixture[st
     assert snap["profile"]["benchmark_name"] == "beam"
     assert snap["profile"]["default_variant"] == "100k"
     assert snap["profile"]["default_metrics"] == ["llm_judge"]
+
+
+def test_package_version_matches_pyproject() -> None:
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    pyproject_ver = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"]
+    assert memory_benchmark.__version__ == pyproject_ver == "0.2.0"

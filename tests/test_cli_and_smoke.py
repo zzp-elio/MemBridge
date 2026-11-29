@@ -203,6 +203,7 @@ def _local_smoke_http_env(
 def test_cli_run_all_smoke_serial_and_concurrent_over_real_http(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     workers: int,
 ) -> None:
     """用本地 HTTP Memory Server + 本地 OpenAI Stub 跑通五基准 12 题固定 smoke（w=1 与 w=2）。"""
@@ -231,6 +232,13 @@ def test_cli_run_all_smoke_serial_and_concurrent_over_real_http(
         )
 
     assert rc == 0
+    captured = capsys.readouterr()
+    stdout_payload = json.loads(captured.out)
+    assert stdout_payload["suite_run_id"] == f"smoke_suite_w{workers}"
+    assert set(stdout_payload["benchmarks"].keys()) == {"locomo", "longmemeval", "beam", "membench", "halumem"}
+    assert "\x1b[" not in captured.err
+    assert "\r" not in captured.err
+    assert "sk-local-test" not in captured.err and "sk-local-test" not in captured.out
     assert counts["answer_llm"] == 12
     # LoCoMo(2) + LongMemEval(5) + BEAM(4 rubric items) + HaluMem(2) = 13 JSON Judge 调用
     assert counts["judge_llm"] == 13

@@ -260,19 +260,3 @@ class MetricResult:
         """返回 JSON 可序列化字典。"""
 
         return asdict(self)
-
-
-@dataclass
-class EvaluationResult:
-    """一次 evaluation 的聚合结果。"""
-
-    dataset_name: str
-    total_questions: int
-    metrics: dict[str, Any] = field(default_factory=dict)
-    detailed_results: list[dict[str, Any]] = field(default_factory=list)
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """返回 JSON 可序列化字典。"""
-
-        return asdict(self)

@@ -14,7 +14,6 @@ from .config import (
     SuiteBenchmarkSpec,
     SuiteConfig,
     bind_dataclass,
-    deep_merge,
     load_app_config,
     load_suite_config,
     resolve_placeholders,
@@ -24,7 +23,6 @@ from .entities import (
     AnswerResult,
     Conversation,
     Dataset,
-    EvaluationResult,
     GoldAnswerInfo,
     ImageRef,
     MetricResult,
@@ -35,7 +33,6 @@ from .entities import (
     format_prompt_messages,
 )
 from .exceptions import (
-    AdapterAlreadyRegisteredError,
     ConfigurationError,
     ContextLengthExceededError,
     DataLeakageError,
@@ -43,7 +40,6 @@ from .exceptions import (
     DatasetValidationError,
     JudgeOutputError,
     MemoryBenchmarkError,
-    UnknownBenchmarkError,
 )
 from .provider_protocol import (
     HttpMemoryProvider,
@@ -66,10 +62,10 @@ from .validators import (
 )
 
 __all__ = [
-    "AdapterAlreadyRegisteredError",
     "AnswerPromptResult",
     "AnswerResult",
     "AppConfig",
+    "BenchmarkProfile",
     "ConfigurationError",
     "ContextLengthExceededError",
     "Conversation",
@@ -77,7 +73,6 @@ __all__ = [
     "Dataset",
     "DatasetNotFoundError",
     "DatasetValidationError",
-    "EvaluationResult",
     "GoldAnswerInfo",
     "HttpMemoryProvider",
     "HttpTransport",
@@ -102,7 +97,6 @@ __all__ = [
     "SuiteConfig",
     "Turn",
     "UnifiedCapability",
-    "UnknownBenchmarkError",
     "bind_dataclass",
     "build_prompt_variable_pool",
     "create_provider",

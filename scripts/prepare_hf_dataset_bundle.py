@@ -156,9 +156,9 @@ def dataset_description(dataset_name: str) -> str:
 
 ## 用途
 
-LoCoMo 是当前 Phase 1 主线 benchmark。它可以归一化为 conversation + QA：
+LoCoMo 是 MemBridge 五大核心评测基准之一。适配器将其归一化为 conversation + QA：
 每个 conversation 包含多个 session，每个 session 包含按顺序排列的 turn，QA 基于
-对应 conversation 进行回答。
+对应 conversation 进行回答（独立与融合评测保留 categories 1–4）。
 
 ## 当前文件
 
@@ -168,20 +168,20 @@ LoCoMo 是当前 Phase 1 主线 benchmark。它可以归一化为 conversation +
 
 - 历史对话会被 adapter 转为 `Conversation -> Session -> Turn`。
 - 问题会被 adapter 转为 `Question`。
-- 标准答案和 evidence 只进入 `GoldAnswerInfo`，不能传给 method。
-- 当前质量指标为 LoCoMo token F1，可选 LLM judge accuracy。
+- 标准答案和 evidence 只进入 `GoldAnswerInfo`，不能传给被测服务。
+- 默认配置指标为 `f1` 与 `llm_judge`。
 """,
         "longmemeval": """\
 # LongMemEval
 
 ## 用途
 
-LongMemEval 是 Phase 1 主线 benchmark。它按 evaluation instance 组织长对话历史和问题，
+LongMemEval 是 MemBridge 五大核心评测基准之一。它按 evaluation instance 组织长对话历史和问题，
 本项目将其归一化为 conversation + QA。
 
 ## 当前文件
 
-- `longmemeval_s_cleaned.json`: 标准/较小版本，默认优先用于 smoke 和早期实验。
+- `longmemeval_s_cleaned.json`: 标准/较小版本（默认 variant，共 500 题）。
 - `longmemeval_m_cleaned.json`: 更大版本，正式实验时作为独立 variant 运行。
 
 ## 结构要点
@@ -189,15 +189,15 @@ LongMemEval 是 Phase 1 主线 benchmark。它按 evaluation instance 组织长�
 - S/M 必须作为独立 variant 运行，不能合并成一个混合 dataset。
 - 问题时间等字段如果存在会进入公开 `Question`。
 - 标准答案、answer session id 等只给 evaluator 使用。
-- 当前主指标为 LLM judge accuracy。
+- 默认主指标为 `llm_judge`（按题型路由官方语义裁判规则）。
 """,
         "halumem": """\
 # HaluMem
 
 ## 用途
 
-HaluMem 当前不进入 Phase 1 主线。后续如果只取 QA-only 或 conversation + QA 可自然适配的
-切片，可以再接入当前 task family。
+HaluMem 是 MemBridge 五大核心评测基准中唯一的流式（streaming）基准。当前仅覆盖其
+Question Answering（QA）任务，严格按 `after_session_id` 在会话写入与检索间交错执行。
 
 ## 当前文件
 
@@ -206,52 +206,51 @@ HaluMem 当前不进入 Phase 1 主线。后续如果只取 QA-only 或 conversa
 
 ## 结构要点
 
-原始 HaluMem 更偏记忆写入和幻觉检测评测。接入前需要确认公开输入、标准标签和当前
-answer-level 指标边界，不能把 evaluator-only 标签传给 method。
+- 原始 HaluMem 还包含 Memory Integrity、Memory Accuracy 与 Memory Update 等提取/冲突评测子任务，MemBridge 当前不宣称覆盖非 QA 子任务。
+- 私有证据中的 `memory_content` 仅提取为 `key_memory_points` 供 evaluator 使用，绝不传给被测服务。
+- 上游许可：HaluMem 标注为 `CC-BY-NC-ND 4.0`，公开发布或镜像打包前请自行核实再分发许可。
 """,
         "mem_gallery": """\
 # Mem-Gallery
 
 ## 用途
 
-Mem-Gallery 当前不进入 Phase 1 主线。它包含多模态材料，本项目 core 已保留 `ImageRef`
-等字段，但 Phase 1 先不运行多模态实验。
+Mem-Gallery 当前作为本地保留的多模态参考目录，尚未纳入 MemBridge 核心五基准评测套件。
 
 ## 当前目录
 
 - `dialog/`: 对话数据。
 - `image/`: 图片资源。
 - `prompts/`: 官方或参考 prompt。
-
-## 结构要点
-
-后续接入前需要确认是否能自然表达为 conversation + QA；如果不能，需要等真实需求出现后
-再设计新的 task family。
 """,
         "membench": """\
 # MemBench
 
 ## 用途
 
-MemBench 当前不进入 Phase 1 主线。后续如果存在 QA-only 或 conversation + QA 可自然适配
-的切片，可以再作为独立工作接入。
+MemBench 是 MemBridge 五大核心评测基准之一，覆盖 FirstAgent 与 ThirdAgent 轨迹选择题。
+
+## 当前文件
+
+- `Membenchdata/data2test/0-10k/`（默认 `0_10k` variant，共 3,400 题）
+- `Membenchdata/data2test/100k/`
 
 ## 结构要点
 
-接入前需要从官方数据和评测流程重新确认公开输入、私有标签和 answer-level metric。
+- 独立评测保留全部分类（共 11 类）；其中 7 类映射到融合六大能力（1,600 题）。
+- 主指标为单字母选项 `exact_match`。
 """,
         "BEAM": """\
 # BEAM
 
 ## 用途
 
-BEAM 当前作为本地参考数据保留，不进入 Phase 1 主线。是否属于 conversation + QA task
-family 需要在正式接入前重新核验。
+BEAM 是 MemBridge 五大核心评测基准之一，覆盖 100K/500K/1M/10M 长上下文对话及 10 类探测能力。
 
 ## 结构要点
 
-目录内可能包含 Hugging Face datasets 格式的子目录和 metadata。上传时保留原始文件，
-但本项目当前 runner 不默认读取 BEAM。
+- 目录包含 Hugging Face datasets Arrow 格式子目录。
+- 默认 `100k` variant（400 题）使用逐条 `rubric` 均值评分，并对 `event_ordering` 额外计算对齐指标。
 """,
     }
     return descriptions.get(
@@ -287,7 +286,7 @@ def build_root_readme(repo_id: str, manifest: BundleManifest) -> str:
     )
     return f"""\
 ---
-pretty_name: AgentMemoryBench Data
+pretty_name: MemBridge Benchmark Data Bundle
 language:
 - en
 - zh
@@ -296,13 +295,12 @@ task_categories:
 license: other
 ---
 
-# AgentMemoryBench Data
+# MemBridge Benchmark Data Bundle
 
-This dataset repository stores runtime benchmark data used by
-[AgentMemoryBench](https://github.com/zzp-elio/AgentMemoryBench).
+This dataset repository mirrors raw benchmark files configured for
+[MemBridge](https://github.com/zzp-elio/MemBridge).
 
-This repository is intended for public download by AgentMemoryBench users. Please keep upstream
-benchmark licenses, citations, and redistribution notes up to date before broad distribution.
+Please verify upstream licenses, citations, and redistribution terms (for example CC-BY-NC-ND 4.0 on HaluMem and CC-BY-NC 4.0 on LoCoMo) before public or commercial redistribution.
 
 ## Repository
 
@@ -321,18 +319,18 @@ benchmark licenses, citations, and redistribution notes up to date before broad 
 ## File integrity
 
 - `manifest.json` records file sizes and SHA256 hashes.
-- `checksums.sha256` can be verified with `sha256sum -c checksums.sha256` on Linux.
+- `checksums.sha256` can be verified with `sha256sum -c checksums.sha256` on Linux (or `shasum -a 256 -c checksums.sha256` on macOS).
 
-## Usage in AgentMemoryBench
+## Usage in MemBridge
 
 Download the repository into the project root as `data/`, or download selected subdirectories:
 
 ```bash
-hf download {repo_id} --type dataset --local-dir data
-hf download {repo_id} --type dataset --include "locomo/**" --local-dir data
+hf download {repo_id} --repo-type dataset --local-dir data
+hf download {repo_id} --repo-type dataset --include "locomo/**" --local-dir data
 ```
 
-AgentMemoryBench adapters expect the same relative layout as this repository.
+MemBridge benchmark adapters expect the same relative layout as this repository.
 """
 
 

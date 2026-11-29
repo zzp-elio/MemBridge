@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +50,11 @@ from memory_benchmark.storage import (
     file_sha256,
     read_jsonl,
 )
-from memory_benchmark.utils.run_logger import RunLogger
+from memory_benchmark.utils.run_logger import (
+    ExperimentProgress,
+    RunLogger,
+    sanitize_log_text,
+)
 
 
 def default_isolation_key(run_id: str, conversation_id: str) -> str:
@@ -119,10 +125,6 @@ class PredictionRunSummary:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    @property
-    def failed_count(self) -> int:
-        return self.failed_conversations
-
 
 @dataclass
 class _ConversationExecutionResult:
@@ -137,6 +139,9 @@ class _ConversationExecutionResult:
     context_tokens: list[int]
     context_token_methods: list[str]
     status_entry: dict[str, Any]
+
+
+_DEDUPED_INGEST_MESSAGES = frozenset({"already processed", "duplicate ingest ignored"})
 
 
 def _execute_single_conversation(
@@ -155,112 +160,129 @@ def _execute_single_conversation(
     skip_retrieval: bool = False,
     isolation_prefix: str | None = None,
     logger: RunLogger,
+    on_session_done: Callable[[str, str, float, float | None, bool], None] | None = None,
+    on_question_done: Callable[[str, str, float, int], None] | None = None,
 ) -> _ConversationExecutionResult:
     conv_id = conversation.conversation_id
     effective_run_id = isolation_prefix or run_id
     isolation_key = default_isolation_key(effective_run_id, conv_id)
-    try:
-        conv_ingest_latencies: list[float] = []
-        server_ingest_latencies: list[float | None] = []
-        pred_records: list[dict[str, Any]] = []
-        prompt_records: list[dict[str, Any]] = []
-        ret_latencies: list[float] = []
-        server_ret_latencies: list[float | None] = []
-        ctx_tokens_list: list[int] = []
-        token_methods: list[str] = []
+    conv_ingest_latencies: list[float] = []
+    server_ingest_latencies: list[float | None] = []
+    pred_records: list[dict[str, Any]] = []
+    prompt_records: list[dict[str, Any]] = []
+    ret_latencies: list[float] = []
+    server_ret_latencies: list[float | None] = []
+    ctx_tokens_list: list[int] = []
+    token_methods: list[str] = []
 
-        # 整理 questions：按 after_session_id 分组，严格拒绝未知 session 引用
-        session_questions: dict[str, list[Question]] = {}
-        trailing_questions: list[Question] = []
-        valid_session_ids = {s.session_id for s in conversation.sessions}
-        for q in questions:
-            if q.after_session_id is not None:
-                if not q.after_session_id.strip() or q.after_session_id not in valid_session_ids:
-                    raise DatasetValidationError(
-                        f"{q.question_id}: unknown after_session_id '{q.after_session_id}'"
-                    )
-                session_questions.setdefault(q.after_session_id, []).append(q)
-            else:
-                trailing_questions.append(q)
-
-        def _handle_questions(q_list: list[Question]) -> None:
-            if skip_retrieval:
-                return
-            for question in q_list:
-                (
-                    pred_record,
-                    prompt_record,
-                    ret_latency_ms,
-                    server_ret_latency_ms,
-                    ctx_tokens,
-                    token_method,
-                ) = _retrieve_and_answer_question(
-                    question=question,
-                    isolation_key=isolation_key,
-                    provider=provider,
-                    answer_reader=answer_reader,
-                    unified_prompt_builder=unified_prompt_builder,
-                    prediction_transform=prediction_transform,
+    # 整理 questions：按 after_session_id 分组，严格拒绝未知 session 引用
+    session_questions: dict[str, list[Question]] = {}
+    trailing_questions: list[Question] = []
+    valid_session_ids = {s.session_id for s in conversation.sessions}
+    for q in questions:
+        if q.after_session_id is not None:
+            if not q.after_session_id.strip() or q.after_session_id not in valid_session_ids:
+                raise DatasetValidationError(
+                    f"{q.question_id}: unknown after_session_id '{q.after_session_id}'"
                 )
-                pred_records.append(pred_record)
-                prompt_records.append(prompt_record)
-                ret_latencies.append(ret_latency_ms)
-                server_ret_latencies.append(server_ret_latency_ms)
-                ctx_tokens_list.append(ctx_tokens)
-                token_methods.append(token_method)
-
-        if not skip_ingest:
-            for session in conversation.sessions:
-                request = IngestRequest(
-                    isolation_key=isolation_key,
-                    session=session,
-                )
-                start = time.perf_counter()
-                result = provider.ingest(request)
-                wall_ms = (time.perf_counter() - start) * 1000.0
-                if not result.is_success:
-                    raise RuntimeError(
-                        f"Ingest failed with code={result.code} for session '{session.session_id}': {result.message}"
-                    )
-                conv_ingest_latencies.append(wall_ms)
-                server_ingest_latencies.append(result.latency_ms)
-
-                # 若当前 session 存在挂载题目（流式穿插模式），立即执行检索答题
-                if session.session_id in session_questions:
-                    _handle_questions(session_questions[session.session_id])
+            session_questions.setdefault(q.after_session_id, []).append(q)
         else:
-            conv_ingest_latencies = [0.0]
-            server_ingest_latencies = [None]
-            for s_qs in session_questions.values():
-                trailing_questions.extend(s_qs)
+            trailing_questions.append(q)
 
-        # 执行尾部未绑定具体 session 的全局题目（LoCoMo、LongMemEval、MemBench 等）
-        _handle_questions(trailing_questions)
+    def _handle_questions(q_list: list[Question]) -> None:
+        if skip_retrieval:
+            return
+        for question in q_list:
+            (
+                pred_record,
+                prompt_record,
+                ret_latency_ms,
+                server_ret_latency_ms,
+                ctx_tokens,
+                token_method,
+            ) = _retrieve_and_answer_question(
+                question=question,
+                isolation_key=isolation_key,
+                provider=provider,
+                answer_reader=answer_reader,
+                unified_prompt_builder=unified_prompt_builder,
+                prediction_transform=prediction_transform,
+            )
+            pred_records.append(pred_record)
+            prompt_records.append(prompt_record)
+            ret_latencies.append(ret_latency_ms)
+            server_ret_latencies.append(server_ret_latency_ms)
+            ctx_tokens_list.append(ctx_tokens)
+            token_methods.append(token_method)
+            if on_question_done is not None:
+                on_question_done(conv_id, question.question_id, ret_latency_ms, ctx_tokens)
 
-        status_entry = {
-            "status": "completed",
-            "session_count": len(conversation.sessions),
-            "total_ingest_latency_ms": round(sum(conv_ingest_latencies), 3),
-        }
-        return _ConversationExecutionResult(
-            index=index,
-            conv_id=conv_id,
-            prediction_records=pred_records,
-            answer_prompt_records=prompt_records,
-            ingest_latencies_ms=conv_ingest_latencies,
-            server_ingest_latencies_ms=server_ingest_latencies,
-            retrieve_latencies_ms=ret_latencies,
-            server_retrieve_latencies_ms=server_ret_latencies,
-            context_tokens=ctx_tokens_list,
-            context_token_methods=token_methods,
-            status_entry=status_entry,
-        )
-    except Exception as exc:
-        logger.log_event(
-            "conversation_failed",
-            {"conversation_id": conv_id, "error": str(exc)},
-        )
-        raise
+    if not skip_ingest:
+        for session in conversation.sessions:
+            request = IngestRequest(
+                isolation_key=isolation_key,
+                session=session,
+            )
+            start = time.perf_counter()
+            result = provider.ingest(request)
+            wall_ms = (time.perf_counter() - start) * 1000.0
+            if not result.is_success:
+                err_detail = sanitize_log_text(result.message)
+                logger.log_event(
+                    "session_failed",
+                    {
+                        "conversation_id": conv_id,
+                        "session_id": session.session_id,
+                        "code": result.code,
+                        "error": err_detail,
+                    },
+                    level="ERROR",
+                )
+                logger.error(
+                    f"Ingest failed conversation={conv_id} session={session.session_id} "
+                    f"code={result.code}: {err_detail}",
+                    to_console=False,
+                )
+                raise RuntimeError(
+                    f"Ingest failed with code={result.code} for session '{session.session_id}': {result.message}"
+                )
+            msg_norm = str(result.message or "").strip().lower()
+            deduped = msg_norm in _DEDUPED_INGEST_MESSAGES
+            conv_ingest_latencies.append(wall_ms)
+            server_ingest_latencies.append(result.latency_ms)
+            if on_session_done is not None:
+                on_session_done(conv_id, session.session_id, wall_ms, result.latency_ms, deduped)
+
+            # 若当前 session 存在挂载题目（流式穿插模式），立即执行检索答题
+            if session.session_id in session_questions:
+                _handle_questions(session_questions[session.session_id])
+    else:
+        conv_ingest_latencies = [0.0]
+        server_ingest_latencies = [None]
+        for s_qs in session_questions.values():
+            trailing_questions.extend(s_qs)
+
+    # 执行尾部未绑定具体 session 的全局题目（LoCoMo、LongMemEval、MemBench 等）
+    _handle_questions(trailing_questions)
+
+    status_entry = {
+        "status": "completed",
+        "session_count": len(conversation.sessions),
+        "total_ingest_latency_ms": round(sum(conv_ingest_latencies), 3),
+    }
+    return _ConversationExecutionResult(
+        index=index,
+        conv_id=conv_id,
+        prediction_records=pred_records,
+        answer_prompt_records=prompt_records,
+        ingest_latencies_ms=conv_ingest_latencies,
+        server_ingest_latencies_ms=server_ingest_latencies,
+        retrieve_latencies_ms=ret_latencies,
+        server_retrieve_latencies_ms=server_ret_latencies,
+        context_tokens=ctx_tokens_list,
+        context_token_methods=token_methods,
+        status_entry=status_entry,
+    )
 
 
 def compute_question_set_sha256_from_public_records(
@@ -624,6 +646,8 @@ def run_predictions(
     memory_server_meta: dict[str, Any] | None = None,
     is_smoke: bool = False,
     run_mode: str | None = None,
+    progress: ExperimentProgress | None = None,
+    remove_progress_on_finish: bool = False,
 ) -> PredictionRunSummary:
     """执行 `Ingest(Session) -> Retrieve -> Answer` 全流程，按 Conversation 完成即时落盘。"""
 
@@ -757,26 +781,198 @@ def run_predictions(
     completed_conversations = 0
     failed_conversations = 0
 
-    def _run_one(idx: int, conv: Conversation) -> _ConversationExecutionResult:
-        return _execute_single_conversation(
-            index=idx,
-            conversation=conv,
-            questions=selected_questions[conv.conversation_id],
-            run_id=run_context.run_id,
-            provider=provider,
-            answer_reader=answer_reader,
-            unified_prompt_builder=unified_prompt_builder,
-            prediction_transform=prediction_transform,
-            skip_ingest=skip_ingest,
-            skip_retrieval=skip_retrieval,
-            isolation_prefix=isolation_prefix,
-            logger=logger,
+    total_sessions = sum(len(conv.sessions) for conv in selected_conversations)
+    total_questions = sum(len(selected_questions[conv.conversation_id]) for conv in selected_conversations)
+    state_lock = threading.Lock()
+    active_workers = 0
+    confirmed_sessions = 0
+    deduped_sessions = 0
+    completed_questions = 0
+    max_workers_cfg = active_policy.max_workers
+    bench_label = dataset.dataset_name
+
+    owned_progress = progress is None
+    active_progress = ExperimentProgress() if owned_progress else progress
+    logger.attach_progress(active_progress)
+
+    prev_on_retry = getattr(provider, "on_retry", None)
+    has_on_retry = hasattr(provider, "on_retry")
+
+    def _http_retry_callback(info: dict[str, Any]) -> None:
+        endpoint = str(info.get("endpoint") or "/")
+        attempt = info.get("attempt")
+        max_attempts = info.get("max_attempts")
+        wait_seconds = info.get("wait_seconds")
+        reason = sanitize_log_text(info.get("reason") or "")
+        logger.log_event(
+            "http_retry",
+            {
+                "endpoint": endpoint,
+                "attempt": attempt,
+                "next_attempt": info.get("next_attempt"),
+                "max_attempts": max_attempts,
+                "wait_seconds": wait_seconds,
+                "reason": reason,
+            },
+            level="WARNING",
         )
+        logger.warning(
+            f"HTTP retry {endpoint} attempt {attempt}/{max_attempts} in {wait_seconds}s: {reason}",
+            to_console=True,
+        )
+        if callable(prev_on_retry):
+            prev_on_retry(info)
+
+    logger.log_event(
+        "run_started",
+        {
+            "run_id": run_context.run_id,
+            "run_mode": resolved_mode,
+            "benchmark_name": dataset.dataset_name,
+            "benchmark_variant": benchmark_variant,
+            "streaming": is_streaming,
+            "resume_ingest": active_policy.resume_ingest,
+            "skip_ingest": skip_ingest,
+            "skip_retrieval": skip_retrieval,
+            "conversations": len(selected_conversations),
+            "sessions": total_sessions,
+            "questions": total_questions,
+            "max_workers": max_workers_cfg,
+            "server_url": (manifest_extra or {}).get("server_url"),
+            "answer_model": run_context.model_name,
+        },
+    )
+    logger.info(
+        f"Prediction stage started: run_id={run_context.run_id} benchmark={bench_label}/{benchmark_variant} "
+        f"mode={resolved_mode} streaming={is_streaming} convs={len(selected_conversations)} "
+        f"sessions={total_sessions} questions={total_questions} workers={max_workers_cfg}",
+        to_console=False,
+    )
+
+    ingest_task = None
+    qa_task = None
+
+    def _stage_meta(*, include_skips: bool = False) -> str:
+        with state_lock:
+            parts = [f"workers={active_workers}/{max_workers_cfg}"]
+            if failed_conversations > 0:
+                parts.append(f"fail={failed_conversations}")
+            if include_skips and deduped_sessions > 0:
+                parts.append(f"skips={deduped_sessions}")
+        return " ".join(parts)
+
+    def _refresh_all_tasks() -> None:
+        if ingest_task is not None:
+            active_progress.update_stage(ingest_task, meta=_stage_meta(include_skips=True))
+        if qa_task is not None:
+            active_progress.update_stage(qa_task, meta=_stage_meta(include_skips=False))
+
+    def _on_session_done(
+        conv_id: str,
+        session_id: str,
+        wall_ms: float,
+        server_ms: float | None,
+        deduped: bool,
+    ) -> None:
+        nonlocal confirmed_sessions, deduped_sessions
+        with state_lock:
+            confirmed_sessions += 1
+            if deduped:
+                deduped_sessions += 1
+        logger.log_event(
+            "session_ingested",
+            {
+                "conversation_id": conv_id,
+                "session_id": session_id,
+                "client_latency_ms": round(wall_ms, 3),
+                "server_latency_ms": round(server_ms, 3) if server_ms is not None else None,
+                "deduped": deduped,
+            },
+        )
+        logger.debug(
+            f"Ingested conversation={conv_id} session={session_id} deduped={deduped} client_ms={wall_ms:.1f}"
+        )
+        if ingest_task is not None:
+            active_progress.update_stage(
+                ingest_task,
+                advance=1,
+                meta=_stage_meta(include_skips=True),
+                logger=logger,
+            )
+
+    def _on_question_done(
+        conv_id: str,
+        question_id: str,
+        ret_ms: float,
+        ctx_tokens: int,
+    ) -> None:
+        nonlocal completed_questions
+        with state_lock:
+            completed_questions += 1
+        logger.log_event(
+            "question_answered",
+            {
+                "conversation_id": conv_id,
+                "question_id": question_id,
+                "retrieve_latency_ms": round(ret_ms, 3),
+                "context_tokens": ctx_tokens,
+            },
+        )
+        logger.debug(
+            f"Answered conversation={conv_id} question={question_id} retrieve_ms={ret_ms:.1f} tokens={ctx_tokens}"
+        )
+        if qa_task is not None:
+            active_progress.update_stage(
+                qa_task,
+                advance=1,
+                meta=_stage_meta(include_skips=False),
+                logger=logger,
+            )
+
+    def _run_one(idx: int, conv: Conversation) -> _ConversationExecutionResult:
+        nonlocal active_workers
+        with state_lock:
+            active_workers += 1
+        _refresh_all_tasks()
+        q_count = len(selected_questions[conv.conversation_id])
+        logger.log_event(
+            "conversation_started",
+            {
+                "conversation_id": conv.conversation_id,
+                "sessions": len(conv.sessions),
+                "questions": q_count,
+            },
+        )
+        logger.info(
+            f"Conversation started: {conv.conversation_id} (sessions={len(conv.sessions)}, questions={q_count})"
+        )
+        try:
+            return _execute_single_conversation(
+                index=idx,
+                conversation=conv,
+                questions=selected_questions[conv.conversation_id],
+                run_id=run_context.run_id,
+                provider=provider,
+                answer_reader=answer_reader,
+                unified_prompt_builder=unified_prompt_builder,
+                prediction_transform=prediction_transform,
+                skip_ingest=skip_ingest,
+                skip_retrieval=skip_retrieval,
+                isolation_prefix=isolation_prefix,
+                logger=logger,
+                on_session_done=_on_session_done,
+                on_question_done=_on_question_done,
+            )
+        finally:
+            with state_lock:
+                active_workers = max(0, active_workers - 1)
+            _refresh_all_tasks()
 
     def _record_completed(res: _ConversationExecutionResult) -> None:
         nonlocal completed_conversations
         conv_results.append(res)
-        completed_conversations += 1
+        with state_lock:
+            completed_conversations += 1
         # Conversation 完成即由主线程增量写入，防止长实验中断丢失已完成工作
         if pred_writer is not None and prompt_writer is not None:
             for rec in res.prediction_records:
@@ -785,127 +981,228 @@ def run_predictions(
                 prompt_writer.append(rec)
         conversation_status[res.conv_id] = res.status_entry
         atomic_write_json(paths.conversation_status_path, conversation_status)
+        logger.log_event(
+            "conversation_completed",
+            {
+                "conversation_id": res.conv_id,
+                "sessions": len(res.ingest_latencies_ms) if not skip_ingest else 0,
+                "questions": len(res.prediction_records),
+            },
+        )
+        logger.info(
+            f"Conversation completed: {res.conv_id} (questions={len(res.prediction_records)})"
+        )
 
     def _record_failure(conv_id: str, exc: Exception) -> None:
         nonlocal first_error, failed_conversations
         if first_error is None:
             first_error = exc
-        failed_conversations += 1
+        with state_lock:
+            failed_conversations += 1
+        safe_err = sanitize_log_text(exc)
         conversation_status[conv_id] = {
             "status": "failed",
-            "error": str(exc),
+            "error": safe_err,
         }
         atomic_write_json(paths.conversation_status_path, conversation_status)
         logger.log_event(
             "conversation_failed",
-            {"conversation_id": conv_id, "error": str(exc)},
+            {"conversation_id": conv_id, "error": safe_err},
+            level="ERROR",
         )
+        logger.error(f"Conversation failed {conv_id}: {safe_err}", to_console=True)
+        _refresh_all_tasks()
 
     loop_finished_normally = False
+    progress_ctx = active_progress if owned_progress else nullcontext(active_progress)
+    if has_on_retry:
+        setattr(provider, "on_retry", _http_retry_callback)
     try:
-        if active_policy.max_workers > 1 and len(indexed_conversations) > 1:
-            with ThreadPoolExecutor(max_workers=active_policy.max_workers) as executor:
-                future_to_conv = {
-                    executor.submit(_run_one, idx, conv): conv
-                    for idx, conv in indexed_conversations
-                }
-                for future in as_completed(future_to_conv):
-                    conv = future_to_conv[future]
-                    try:
-                        _record_completed(future.result())
-                    except Exception as exc:
-                        _record_failure(conv.conversation_id, exc)
-        else:
-            for idx, conv in indexed_conversations:
-                try:
-                    _record_completed(_run_one(idx, conv))
-                except Exception as exc:
-                    _record_failure(conv.conversation_id, exc)
-        loop_finished_normally = True
+        with progress_ctx:
+            if not skip_ingest:
+                if is_streaming:
+                    ingest_desc = f"{bench_label} · Ingest (streaming)"
+                elif active_policy.resume_ingest:
+                    ingest_desc = f"{bench_label} · Ingest (resume)"
+                else:
+                    ingest_desc = f"{bench_label} · Ingest"
+                ingest_task = active_progress.begin_stage(
+                    ingest_desc,
+                    total=total_sessions,
+                    meta=f"workers=0/{max_workers_cfg}",
+                )
+            if not skip_retrieval:
+                qa_desc = (
+                    f"{bench_label} · Retrieve & Answer (interleaved)"
+                    if is_streaming
+                    else f"{bench_label} · Retrieve & Answer"
+                )
+                qa_task = active_progress.begin_stage(
+                    qa_desc,
+                    total=total_questions,
+                    meta=f"workers=0/{max_workers_cfg}",
+                )
+
+            try:
+                if active_policy.max_workers > 1 and len(indexed_conversations) > 1:
+                    with ThreadPoolExecutor(max_workers=active_policy.max_workers) as executor:
+                        future_to_conv = {
+                            executor.submit(_run_one, idx, conv): conv
+                            for idx, conv in indexed_conversations
+                        }
+                        for future in as_completed(future_to_conv):
+                            conv = future_to_conv[future]
+                            try:
+                                _record_completed(future.result())
+                            except Exception as exc:
+                                _record_failure(conv.conversation_id, exc)
+                else:
+                    for idx, conv in indexed_conversations:
+                        try:
+                            _record_completed(_run_one(idx, conv))
+                        except Exception as exc:
+                            _record_failure(conv.conversation_id, exc)
+                loop_finished_normally = True
+            finally:
+                # 无论正常结束还是中断，按原始数据集顺序做最终原子重写，保证对外顺序稳定
+                conv_results.sort(key=lambda r: r.index)
+                prediction_records: list[dict[str, Any]] = []
+                answer_prompt_records: list[dict[str, Any]] = []
+                session_ingest_latencies_ms: list[float] = []
+                server_ingest_latencies_ms: list[float | None] = []
+                question_retrieve_latencies_ms: list[float] = []
+                server_retrieve_latencies_ms: list[float | None] = []
+                question_context_tokens: list[int] = []
+
+                for r in conv_results:
+                    prediction_records.extend(r.prediction_records)
+                    answer_prompt_records.extend(r.answer_prompt_records)
+                    session_ingest_latencies_ms.extend(r.ingest_latencies_ms)
+                    server_ingest_latencies_ms.extend(
+                        value for value in r.server_ingest_latencies_ms if value is not None
+                    )
+                    question_retrieve_latencies_ms.extend(r.retrieve_latencies_ms)
+                    server_retrieve_latencies_ms.extend(
+                        value for value in r.server_retrieve_latencies_ms if value is not None
+                    )
+                    question_context_tokens.extend(r.context_tokens)
+
+                atomic_write_jsonl(paths.method_predictions_path, prediction_records)
+                atomic_write_jsonl(paths.answer_prompts_path, answer_prompt_records)
+                atomic_write_json(paths.conversation_status_path, conversation_status)
+
+                if not loop_finished_normally:
+                    final_status = "interrupted"
+                elif completed_conversations == 0 and failed_conversations > 0:
+                    final_status = "failed"
+                elif failed_conversations > 0:
+                    final_status = "completed_with_failures"
+                else:
+                    final_status = "completed"
+
+                finished_at = datetime.now(timezone.utc).isoformat()
+                stages = dict(manifest.get("stages") or {})
+                prior_ingest_stage = dict(((prior_manifest or {}).get("stages") or {}).get("ingest") or {})
+                prev_resume_count = int(prior_ingest_stage.get("resume_count") or 0)
+                resume_count = prev_resume_count + (1 if active_policy.resume_ingest else 0)
+                was_resumed = bool(active_policy.resume_ingest or prior_ingest_stage.get("resumed"))
+                if not skip_ingest:
+                    ingest_note = (
+                        "Resumed static ingest replayed all sessions in order; timings include server idempotent skips and do not reflect fresh cold-start ingestion speed."
+                        if was_resumed
+                        else "Local manifest records client-observed ingest completion; remote Memory Server state cannot be verified directly."
+                    )
+                    ingest_entry: dict[str, Any] = {
+                        "status": "completed" if final_status == "completed" else final_status,
+                        "completed_at": finished_at,
+                        "completed_conversations": completed_conversations,
+                        "failed_conversations": failed_conversations,
+                        "dataset_sha256": dataset_sha256,
+                        "question_set_sha256": question_set_sha256,
+                        "note": ingest_note,
+                    }
+                    if was_resumed:
+                        ingest_entry["resumed"] = True
+                        ingest_entry["resume_count"] = resume_count
+                    stages["ingest"] = ingest_entry
+                if not skip_retrieval:
+                    stage_key = "query" if skip_ingest else "answer"
+                    stages[stage_key] = {
+                        "status": final_status,
+                        "completed_at": finished_at,
+                        "completed_conversations": completed_conversations,
+                        "failed_conversations": failed_conversations,
+                        "completed_questions": len(prediction_records),
+                        "answer_model": (protocol_snapshot or {}).get("answer_llm", {}).get("model")
+                        or (manifest_extra or {}).get("answer_model")
+                        or run_context.model_name,
+                        "answer_prompt_sha256": (protocol_snapshot or {}).get("answer_prompt_sha256"),
+                        "answer_llm": (protocol_snapshot or {}).get("answer_llm"),
+                    }
+                manifest["status"] = final_status
+                manifest["finished_at"] = finished_at
+                manifest["completed_conversations"] = completed_conversations
+                manifest["failed_conversations"] = failed_conversations
+                manifest["completed_questions"] = len(prediction_records)
+                manifest["prediction_file_sha256"] = file_sha256(paths.method_predictions_path)
+                manifest["stages"] = stages
+                atomic_write_json(paths.manifest_path, manifest)
+
+                remaining_sessions = max(0, total_sessions - confirmed_sessions)
+                remaining_questions = max(0, total_questions - completed_questions)
+                if ingest_task is not None:
+                    ing_parts: list[str] = []
+                    if deduped_sessions > 0:
+                        ing_parts.append(f"skips={deduped_sessions}")
+                    if remaining_sessions > 0:
+                        ing_parts.append(f"remaining={remaining_sessions}")
+                    if failed_conversations > 0:
+                        ing_parts.append(f"fail_convs={failed_conversations}")
+                    active_progress.finish_stage(
+                        ingest_task,
+                        status=final_status,
+                        meta=" ".join(ing_parts),
+                        remove=remove_progress_on_finish,
+                        logger=logger,
+                    )
+                if qa_task is not None:
+                    qa_parts: list[str] = []
+                    if remaining_questions > 0:
+                        qa_parts.append(f"remaining={remaining_questions}")
+                    if failed_conversations > 0:
+                        qa_parts.append(f"fail_convs={failed_conversations}")
+                    active_progress.finish_stage(
+                        qa_task,
+                        status=final_status,
+                        meta=" ".join(qa_parts),
+                        remove=remove_progress_on_finish,
+                        logger=logger,
+                    )
+
+                logger.log_event(
+                    "run_completed",
+                    {
+                        "run_id": run_context.run_id,
+                        "status": final_status,
+                        "completed_conversations": completed_conversations,
+                        "failed_conversations": failed_conversations,
+                        "confirmed_sessions": confirmed_sessions,
+                        "deduped_sessions": deduped_sessions,
+                        "completed_questions": completed_questions,
+                    },
+                    level="ERROR" if final_status in {"failed", "interrupted"} else (
+                        "WARNING" if final_status == "completed_with_failures" else "INFO"
+                    ),
+                )
+                logger.info(
+                    f"Prediction stage finished: status={final_status} convs={completed_conversations}/{len(selected_conversations)} "
+                    f"sessions={confirmed_sessions}/{total_sessions} questions={completed_questions}/{total_questions} failed={failed_conversations}",
+                    to_console=False,
+                )
     finally:
-        # 无论正常结束还是中断，按原始数据集顺序做最终原子重写，保证对外顺序稳定
-        conv_results.sort(key=lambda r: r.index)
-        prediction_records: list[dict[str, Any]] = []
-        answer_prompt_records: list[dict[str, Any]] = []
-        session_ingest_latencies_ms: list[float] = []
-        server_ingest_latencies_ms: list[float | None] = []
-        question_retrieve_latencies_ms: list[float] = []
-        server_retrieve_latencies_ms: list[float | None] = []
-        question_context_tokens: list[int] = []
-
-        for r in conv_results:
-            prediction_records.extend(r.prediction_records)
-            answer_prompt_records.extend(r.answer_prompt_records)
-            session_ingest_latencies_ms.extend(r.ingest_latencies_ms)
-            server_ingest_latencies_ms.extend(
-                value for value in r.server_ingest_latencies_ms if value is not None
-            )
-            question_retrieve_latencies_ms.extend(r.retrieve_latencies_ms)
-            server_retrieve_latencies_ms.extend(
-                value for value in r.server_retrieve_latencies_ms if value is not None
-            )
-            question_context_tokens.extend(r.context_tokens)
-
-        atomic_write_jsonl(paths.method_predictions_path, prediction_records)
-        atomic_write_jsonl(paths.answer_prompts_path, answer_prompt_records)
-        atomic_write_json(paths.conversation_status_path, conversation_status)
-
-        if not loop_finished_normally:
-            final_status = "interrupted"
-        elif completed_conversations == 0 and failed_conversations > 0:
-            final_status = "failed"
-        elif failed_conversations > 0:
-            final_status = "completed_with_failures"
-        else:
-            final_status = "completed"
-
-        finished_at = datetime.now(timezone.utc).isoformat()
-        stages = dict(manifest.get("stages") or {})
-        prior_ingest_stage = dict(((prior_manifest or {}).get("stages") or {}).get("ingest") or {})
-        prev_resume_count = int(prior_ingest_stage.get("resume_count") or 0)
-        resume_count = prev_resume_count + (1 if active_policy.resume_ingest else 0)
-        was_resumed = bool(active_policy.resume_ingest or prior_ingest_stage.get("resumed"))
-        if not skip_ingest:
-            ingest_note = (
-                "Resumed static ingest replayed all sessions in order; timings include server idempotent skips and do not reflect fresh cold-start ingestion speed."
-                if was_resumed
-                else "Local manifest records client-observed ingest completion; remote Memory Server state cannot be verified directly."
-            )
-            ingest_entry: dict[str, Any] = {
-                "status": "completed" if final_status == "completed" else final_status,
-                "completed_at": finished_at,
-                "completed_conversations": completed_conversations,
-                "failed_conversations": failed_conversations,
-                "dataset_sha256": dataset_sha256,
-                "question_set_sha256": question_set_sha256,
-                "note": ingest_note,
-            }
-            if was_resumed:
-                ingest_entry["resumed"] = True
-                ingest_entry["resume_count"] = resume_count
-            stages["ingest"] = ingest_entry
-        if not skip_retrieval:
-            stage_key = "query" if skip_ingest else "answer"
-            stages[stage_key] = {
-                "status": final_status,
-                "completed_at": finished_at,
-                "completed_conversations": completed_conversations,
-                "failed_conversations": failed_conversations,
-                "completed_questions": len(prediction_records),
-                "answer_model": (protocol_snapshot or {}).get("answer_llm", {}).get("model")
-                or (manifest_extra or {}).get("answer_model")
-                or run_context.model_name,
-                "answer_prompt_sha256": (protocol_snapshot or {}).get("answer_prompt_sha256"),
-                "answer_llm": (protocol_snapshot or {}).get("answer_llm"),
-            }
-        manifest["status"] = final_status
-        manifest["finished_at"] = finished_at
-        manifest["completed_conversations"] = completed_conversations
-        manifest["failed_conversations"] = failed_conversations
-        manifest["completed_questions"] = len(prediction_records)
-        manifest["prediction_file_sha256"] = file_sha256(paths.method_predictions_path)
-        manifest["stages"] = stages
-        atomic_write_json(paths.manifest_path, manifest)
+        if has_on_retry:
+            setattr(provider, "on_retry", prev_on_retry)
+        logger.attach_progress(None)
 
     if completed_conversations == 0 and failed_conversations > 0:
         if first_error is not None:
@@ -1294,6 +1591,8 @@ def run_offline_answer(
     expected_benchmark: str | None = None,
     max_workers: int = 1,
     answer_protocol_snapshot: dict[str, Any] | None = None,
+    progress: ExperimentProgress | None = None,
+    remove_progress_on_finish: bool = False,
 ) -> PredictionRunSummary:
     """复用已保存的 `formatted_memory` 离线重跑 Answer LLM，不访问 Memory Server。"""
     if max_workers < 1:
@@ -1378,17 +1677,111 @@ def run_offline_answer(
         updated_prompt["answer_prompt"] = prompt_result.answer_prompt
         return idx, pred_record, updated_prompt
 
+    logger = RunLogger(paths.logs_dir)
+    owned_progress = progress is None
+    active_progress = ExperimentProgress() if owned_progress else progress
+    logger.attach_progress(active_progress)
+    total_work = len(work_items)
+    state_lock = threading.Lock()
+    active_workers = 0
+    completed_count = 0
+
+    def _answer_meta() -> str:
+        with state_lock:
+            return f"workers={active_workers}/{max_workers}"
+
+    logger.log_event(
+        "offline_answer_started",
+        {
+            "run_id": str(manifest.get("run_id") or paths.run_dir.name),
+            "benchmark_name": benchmark_name,
+            "questions": total_work,
+            "max_workers": max_workers,
+            "answer_model": answer_reader.client.model_name,
+        },
+    )
+    logger.info(
+        f"Offline answer started: benchmark={benchmark_name} questions={total_work} workers={max_workers} model={answer_reader.client.model_name}",
+        to_console=False,
+    )
+
     answered: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-    if max_workers > 1 and len(work_items) > 1:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_answer_one, item) for item in work_items]
-            for fut in as_completed(futures):
-                answered.append(fut.result())
-    else:
-        for item in work_items:
-            answered.append(_answer_one(item))
+    answer_task = None
+    finished_normally = False
+    progress_ctx = active_progress if owned_progress else nullcontext(active_progress)
+    try:
+        with progress_ctx:
+            answer_task = active_progress.begin_stage(
+                f"{benchmark_name or 'run'} · Offline Answer",
+                total=total_work,
+                meta=f"workers=0/{max_workers}",
+            )
+
+            def _tracked_answer_one(item: tuple[int, Question, dict[str, Any]]) -> tuple[int, dict[str, Any], dict[str, Any]]:
+                nonlocal active_workers, completed_count
+                with state_lock:
+                    active_workers += 1
+                active_progress.update_stage(answer_task, meta=_answer_meta())
+                try:
+                    result_tuple = _answer_one(item)
+                finally:
+                    with state_lock:
+                        active_workers = max(0, active_workers - 1)
+                with state_lock:
+                    completed_count += 1
+                question = item[1]
+                logger.log_event(
+                    "question_answered",
+                    {
+                        "conversation_id": question.conversation_id,
+                        "question_id": question.question_id,
+                        "offline": True,
+                    },
+                )
+                active_progress.update_stage(
+                    answer_task,
+                    advance=1,
+                    meta=_answer_meta(),
+                    logger=logger,
+                )
+                return result_tuple
+
+            if max_workers > 1 and len(work_items) > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [executor.submit(_tracked_answer_one, item) for item in work_items]
+                    for fut in as_completed(futures):
+                        answered.append(fut.result())
+            else:
+                for item in work_items:
+                    answered.append(_tracked_answer_one(item))
+            finished_normally = True
+    except Exception as exc:
+        safe_err = sanitize_log_text(exc)
+        logger.log_event("offline_answer_failed", {"error": safe_err}, level="ERROR")
+        logger.error(f"Offline answer failed: {safe_err}", to_console=True)
+        raise
+    finally:
+        if answer_task is not None:
+            remaining = max(0, total_work - completed_count)
+            finish_meta = f"remaining={remaining}" if remaining > 0 else ""
+            active_progress.finish_stage(
+                answer_task,
+                status="completed" if finished_normally else "interrupted",
+                meta=finish_meta,
+                remove=remove_progress_on_finish,
+                logger=logger,
+            )
+        logger.attach_progress(None)
 
     answered.sort(key=lambda item: item[0])
+    logger.log_event(
+        "offline_answer_completed",
+        {"questions": len(answered), "answer_model": answer_reader.client.model_name},
+    )
+    logger.info(
+        f"Offline answer completed: questions={len(answered)}/{total_work} model={answer_reader.client.model_name}",
+        to_console=False,
+    )
     new_preds = [item[1] for item in answered]
     new_prompts = [item[2] for item in answered]
 

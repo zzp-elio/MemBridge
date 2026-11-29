@@ -56,9 +56,6 @@ def list_evaluators() -> list[str]:
     return list(SUPPORTED_METRICS)
 
 
-list_metrics = list_evaluators
-
-
 def create_evaluator(
     metric_name: str,
     benchmark_name: str = "default",
@@ -116,7 +113,6 @@ __all__ = [
     "compute_event_ordering_metrics",
     "create_evaluator",
     "list_evaluators",
-    "list_metrics",
     "normalize_answer",
     "normalized_tokens",
     "parse_judge_response",

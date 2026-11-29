@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any, Generic, TypeVar
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 from .entities import Session, Turn
@@ -29,6 +30,7 @@ from .validators import validate_no_private_keys
 
 T = TypeVar("T")
 HttpTransport = Callable[[str, dict[str, Any], float | None], dict[str, Any]]
+RetryCallback = Callable[[dict[str, Any]], None]
 SUPPORTED_METHODS: tuple[str, ...] = ("mock", "http")
 
 
@@ -272,6 +274,8 @@ def _default_urllib_transport(
     headers: Mapping[str, str] | None = None,
     *,
     retry_on_ambiguous_result: bool = True,
+    on_retry: RetryCallback | None = None,
+    endpoint_label: str | None = None,
 ) -> dict[str, Any]:
     """使用标准库 urllib 发送 JSON POST 请求并解析 JSON 响应。
 
@@ -291,6 +295,25 @@ def _default_urllib_transport(
 
     attempts = max(1, int(max_retries))
     retryable_http_codes = (429, 502, 503, 504) if retry_on_ambiguous_result else (429, 503)
+    safe_endpoint = endpoint_label or urlsplit(url).path or "/"
+
+    def _notify_retry(attempt_index: int, wait_seconds: float, reason: str) -> None:
+        if on_retry is None:
+            return
+        try:
+            on_retry(
+                {
+                    "endpoint": safe_endpoint,
+                    "attempt": attempt_index + 1,
+                    "next_attempt": attempt_index + 2,
+                    "max_attempts": attempts,
+                    "wait_seconds": wait_seconds,
+                    "reason": reason,
+                }
+            )
+        except Exception:
+            # 观测回调失败不得影响正常协议重试
+            pass
 
     for attempt in range(attempts):
         req = urllib.request.Request(
@@ -306,7 +329,9 @@ def _default_urllib_transport(
                 break
         except urllib.error.HTTPError as exc:
             if exc.code in retryable_http_codes and attempt < attempts - 1:
-                time.sleep(0.5 * (2**attempt))
+                wait_seconds = 0.5 * (2**attempt)
+                _notify_retry(attempt, wait_seconds, f"HTTP {exc.code}: {exc.reason}")
+                time.sleep(wait_seconds)
                 continue
             return _parse_http_error_response(exc)
         except (urllib.error.URLError, ConnectionError, OSError, TimeoutError) as exc:
@@ -314,7 +339,9 @@ def _default_urllib_transport(
             is_timeout = _is_timeout_error(exc)
             can_retry = retry_on_ambiguous_result or _is_connection_refused_error(exc)
             if can_retry and attempt < attempts - 1:
-                time.sleep(0.5 * (attempt + 1))
+                wait_seconds = 0.5 * (attempt + 1)
+                _notify_retry(attempt, wait_seconds, f"{type(exc).__name__}: {last_error_message}")
+                time.sleep(wait_seconds)
                 continue
             error_code = 504 if is_timeout else 503
             label = "Timeout" if is_timeout else "Network error"
@@ -378,6 +405,7 @@ class HttpMemoryProvider(MemoryProvider):
         headers: Mapping[str, str] | None = None,
         max_retries: int = 3,
         retry_ambiguous_ingest: bool = False,
+        on_retry: RetryCallback | None = None,
     ) -> None:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url must be a non-empty string")
@@ -390,6 +418,7 @@ class HttpMemoryProvider(MemoryProvider):
         self.headers = dict(headers or {})
         self.max_retries = max_retries
         self.retry_ambiguous_ingest = retry_ambiguous_ingest
+        self.on_retry = on_retry
         self._custom_transport = transport
 
     def _call_endpoint(
@@ -409,6 +438,8 @@ class HttpMemoryProvider(MemoryProvider):
             max_retries=self.max_retries,
             headers=self.headers,
             retry_on_ambiguous_result=retry_on_ambiguous_result,
+            on_retry=self.on_retry,
+            endpoint_label=endpoint,
         )
 
     def ingest(self, request: IngestRequest) -> Result[None]:
@@ -584,6 +615,7 @@ __all__ = [
     "Result",
     "RetrievePayload",
     "RetrieveRequest",
+    "RetryCallback",
     "SUPPORTED_METHODS",
     "create_provider",
     "list_methods",

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +31,11 @@ from memory_benchmark.storage import (
     atomic_write_jsonl,
     file_sha256,
     read_jsonl,
+)
+from memory_benchmark.utils.run_logger import (
+    ExperimentProgress,
+    RunLogger,
+    sanitize_log_text,
 )
 
 
@@ -67,6 +74,8 @@ def run_artifact_evaluation(
     max_workers: int = 1,
     *,
     protocol_snapshot: dict[str, Any] | None = None,
+    progress: ExperimentProgress | None = None,
+    remove_progress_on_finish: bool = False,
 ) -> EvaluationRunSummary:
     """基于标准 Artifacts 运行单个 AnswerEvaluator，计算得分并更新评估 Stage 配置快照。"""
 
@@ -132,6 +141,25 @@ def run_artifact_evaluation(
     ]
     eligible_question_ids = completed_question_ids
 
+    logger = RunLogger(paths.logs_dir)
+    metric_label = str(getattr(evaluator, "metric_name", None) or "evaluator")
+    logger.log_event(
+        "eval_started",
+        {
+            "run_id": run_id,
+            "benchmark_name": benchmark_name,
+            "metric_name": metric_label,
+            "eligible_questions": len(eligible_question_ids),
+            "missing_questions": len(missing_question_ids),
+            "max_workers": max(1, max_workers),
+        },
+    )
+    logger.info(
+        f"Evaluation started: run_id={run_id} benchmark={benchmark_name} metric={metric_label} "
+        f"questions={len(eligible_question_ids)} missing={len(missing_question_ids)} workers={max(1, max_workers)}",
+        to_console=False,
+    )
+
     eval_results = _evaluate_questions(
         evaluator=evaluator,
         public_by_id=public_by_id,
@@ -139,6 +167,11 @@ def run_artifact_evaluation(
         private_by_id=private_by_id,
         ordered_question_ids=eligible_question_ids,
         max_workers=max_workers,
+        benchmark_name=benchmark_name,
+        logger=logger,
+        progress=progress,
+        remove_progress_on_finish=remove_progress_on_finish,
+        missing_count=len(missing_question_ids),
     )
 
     score_records: list[dict[str, Any]] = []
@@ -291,6 +324,30 @@ def run_artifact_evaluation(
     stages["eval"] = eval_stages
     manifest["stages"] = stages
     atomic_write_json(paths.manifest_path, manifest)
+
+    logger.log_event(
+        "eval_completed",
+        {
+            "run_id": run_id,
+            "benchmark_name": benchmark_name,
+            "metric_name": resolved_metric_name,
+            "total_questions": summary.total_questions,
+            "scored_questions": summary.scored_questions,
+            "missing_questions": summary.missing_questions,
+            "undecidable_count": summary.undecidable_count,
+            "judge_error_count": summary.judge_error_count,
+            "event_ordering_error_count": summary.event_ordering_error_count,
+            "mean_score": summary.mean_score,
+            "provisional": summary.provisional,
+        },
+        level="WARNING" if summary.provisional else "INFO",
+    )
+    logger.info(
+        f"Evaluation finished: metric={resolved_metric_name} mean_score={summary.mean_score} "
+        f"scored={summary.scored_questions}/{summary.total_questions} undecidable={summary.undecidable_count} "
+        f"judge_errors={summary.judge_error_count} eo_errors={summary.event_ordering_error_count}",
+        to_console=False,
+    )
     return summary
 
 
@@ -385,38 +442,6 @@ def calculate_score_statistics(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _excluded_from_mean(record: dict[str, Any]) -> bool:
-    """UNDECIDABLE 与 JUDGE_ERROR 不进入自动均分。缺预测的题保留，并按 0 分计入。"""
-    details = record.get("details")
-    if not isinstance(details, dict):
-        return False
-    if details.get("exclude_from_scorable_mean") is True:
-        return True
-    return details.get("verdict") in {"UNDECIDABLE", "JUDGE_ERROR"}
-
-
-def _is_judge_error(record: dict[str, Any]) -> bool:
-    details = record.get("details")
-    return isinstance(details, dict) and details.get("verdict") == "JUDGE_ERROR"
-
-
-def _needs_human_review(record: dict[str, Any]) -> bool:
-    details = record.get("details")
-    if not isinstance(details, dict):
-        return False
-    return bool(
-        details.get("human_review_required") is True
-        or details.get("needs_human_review") is True
-        or details.get("verdict") in {"UNDECIDABLE", "JUDGE_ERROR"}
-    )
-
-
-def _mean_score(records: list[dict[str, Any]]) -> float | None:
-    if not records:
-        return None
-    return sum(float(record["score"]) for record in records) / len(records)
-
-
 def _evaluate_questions(
     *,
     evaluator: AnswerEvaluator,
@@ -425,6 +450,11 @@ def _evaluate_questions(
     private_by_id: dict[str, dict[str, Any]],
     ordered_question_ids: list[str],
     max_workers: int,
+    benchmark_name: str = "",
+    logger: RunLogger | None = None,
+    progress: ExperimentProgress | None = None,
+    remove_progress_on_finish: bool = False,
+    missing_count: int = 0,
 ) -> list[dict[str, Any]]:
     question_args = [
         (
@@ -437,28 +467,177 @@ def _evaluate_questions(
         for idx, qid in enumerate(ordered_question_ids)
     ]
     total = len(question_args)
-    metric_name = getattr(evaluator, "metric_name", "evaluator")
-    if max_workers <= 1:
-        results = []
-        for completed, args in enumerate(question_args, 1):
-            results.append(_evaluate_one_question(*args))
-            if completed % 100 == 0 or completed == total:
-                print(f"[{metric_name}] Evaluated {completed}/{total} ({completed/total*100:.1f}%) questions...")
-        return results
+    metric_name = str(getattr(evaluator, "metric_name", None) or "evaluator")
+    effective_workers = max(1, int(max_workers))
+    owned_progress = progress is None
+    active_progress = ExperimentProgress() if owned_progress else progress
+    if logger is not None:
+        logger.attach_progress(active_progress)
 
-    results = []
-    completed = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(_evaluate_one_question, *args): args[-1]
-            for args in question_args
-        }
-        for future in as_completed(futures):
-            results.append(future.result())
-            completed += 1
-            if completed % 100 == 0 or completed == total:
-                print(f"[{metric_name}] Evaluated {completed}/{total} ({completed/total*100:.1f}%) questions...")
-    results.sort(key=lambda r: r["_idx"])
+    state_lock = threading.Lock()
+    active_workers = 0
+    ok_completed = 0
+    processed_count = 0
+    eval_error_count = 0
+    undecidable_count = 0
+
+    def _eval_meta() -> str:
+        with state_lock:
+            parts = [f"workers={active_workers}/{effective_workers}"]
+            if eval_error_count > 0:
+                parts.append(f"err={eval_error_count}")
+            if undecidable_count > 0:
+                parts.append(f"undec={undecidable_count}")
+            if missing_count > 0:
+                parts.append(f"missing={missing_count}")
+        return " ".join(parts)
+
+    prev_on_retry = getattr(evaluator, "on_retry", None)
+    has_on_retry = hasattr(evaluator, "on_retry")
+
+    def _judge_retry_hook(info: dict[str, Any]) -> None:
+        if logger is not None:
+            reason = sanitize_log_text(info.get("reason") or "")
+            logger.log_event(
+                "judge_retry",
+                {
+                    "endpoint": info.get("endpoint") or "judge_llm",
+                    "attempt": info.get("attempt"),
+                    "next_attempt": info.get("next_attempt"),
+                    "max_attempts": info.get("max_attempts"),
+                    "wait_seconds": info.get("wait_seconds"),
+                    "reason": reason,
+                },
+                level="WARNING",
+            )
+            logger.warning(
+                f"Judge LLM retry ({info.get('endpoint')}) attempt {info.get('attempt')}/{info.get('max_attempts')} "
+                f"in {info.get('wait_seconds')}s: {reason}",
+                to_console=True,
+            )
+        if callable(prev_on_retry):
+            prev_on_retry(info)
+
+    desc_prefix = f"{benchmark_name} · " if benchmark_name else ""
+    results: list[dict[str, Any]] = []
+    eval_task = None
+    finished_normally = False
+    progress_ctx = active_progress if owned_progress else nullcontext(active_progress)
+
+    if has_on_retry:
+        setattr(evaluator, "on_retry", _judge_retry_hook)
+    try:
+        with progress_ctx:
+            eval_task = active_progress.begin_stage(
+                f"{desc_prefix}Eval ({metric_name})",
+                total=total,
+                meta=_eval_meta(),
+            )
+
+            def _run_eval_item(args: tuple[AnswerEvaluator, dict[str, Any], dict[str, Any], dict[str, Any], int]) -> dict[str, Any]:
+                nonlocal active_workers, ok_completed, processed_count, eval_error_count, undecidable_count
+                with state_lock:
+                    active_workers += 1
+                active_progress.update_stage(eval_task, meta=_eval_meta())
+                try:
+                    item_res = _evaluate_one_question(*args)
+                finally:
+                    with state_lock:
+                        active_workers = max(0, active_workers - 1)
+
+                details = item_res.get("details") if isinstance(item_res.get("details"), dict) else {}
+                verdict = details.get("verdict")
+                eo_metrics = details.get("event_ordering_metrics")
+                has_error = verdict == "JUDGE_ERROR" or (
+                    isinstance(eo_metrics, dict) and eo_metrics.get("status") == "error"
+                )
+                is_undecidable = verdict == "UNDECIDABLE"
+                with state_lock:
+                    processed_count += 1
+                    if has_error:
+                        eval_error_count += 1
+                    else:
+                        ok_completed += 1
+                    if is_undecidable:
+                        undecidable_count += 1
+
+                if logger is not None:
+                    if has_error:
+                        err_reason = sanitize_log_text(
+                            details.get("error_message")
+                            or (eo_metrics.get("error_message") if isinstance(eo_metrics, dict) else "")
+                            or details.get("reason")
+                            or "evaluation error"
+                        )
+                        logger.log_event(
+                            "eval_question_error",
+                            {
+                                "question_id": item_res["question_id"],
+                                "metric_name": metric_name,
+                                "verdict": verdict,
+                                "error": err_reason,
+                            },
+                            level="WARNING",
+                        )
+                        logger.warning(
+                            f"Eval error metric={metric_name} question={item_res['question_id']}: {err_reason}",
+                            to_console=True,
+                        )
+                    else:
+                        logger.debug(
+                            f"Evaluated metric={metric_name} question={item_res['question_id']} score={item_res['score']}"
+                        )
+
+                active_progress.update_stage(
+                    eval_task,
+                    advance=0 if has_error else 1,
+                    meta=_eval_meta(),
+                    logger=logger,
+                )
+                return item_res
+
+            if effective_workers <= 1 or len(question_args) <= 1:
+                for args in question_args:
+                    results.append(_run_eval_item(args))
+            else:
+                with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                    futures = {
+                        executor.submit(_run_eval_item, args): args[-1]
+                        for args in question_args
+                    }
+                    for future in as_completed(futures):
+                        results.append(future.result())
+                results.sort(key=lambda r: r["_idx"])
+            finished_normally = True
+    finally:
+        if has_on_retry:
+            setattr(evaluator, "on_retry", prev_on_retry)
+        if eval_task is not None:
+            if not finished_normally:
+                stage_status = "interrupted"
+            elif eval_error_count > 0:
+                stage_status = "completed_with_errors"
+            else:
+                stage_status = "completed"
+            finish_parts: list[str] = []
+            if eval_error_count > 0:
+                finish_parts.append(f"err={eval_error_count}")
+            if undecidable_count > 0:
+                finish_parts.append(f"undec={undecidable_count}")
+            if missing_count > 0:
+                finish_parts.append(f"missing={missing_count}")
+            remaining = max(0, total - processed_count)
+            if remaining > 0:
+                finish_parts.append(f"remaining={remaining}")
+            active_progress.finish_stage(
+                eval_task,
+                status=stage_status,
+                meta=" ".join(finish_parts),
+                remove=remove_progress_on_finish,
+                logger=logger,
+            )
+        if logger is not None:
+            logger.attach_progress(None)
     return results
 
 

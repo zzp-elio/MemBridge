@@ -136,16 +136,3 @@ def reached_limit(count: int, limit: int | None) -> bool:
     """
 
     return limit is not None and count >= limit
-
-
-def sorted_json_files(path: Path) -> list[Path]:
-    """返回目录下按文件名排序的 JSON 文件。
-
-    输入:
-        path: 要扫描的目录。
-
-    输出:
-        list[Path]: 只包含普通 `.json` 文件的排序列表。
-    """
-
-    return sorted(file for file in path.glob("*.json") if file.is_file())

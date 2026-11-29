@@ -119,5 +119,17 @@
 
 ## 未验证事项
 
-1. 以上 5 套 Benchmark 均未在本轮重构中使用真实付费 LLM API 跑全量评测，仅验证了源码核对、本地真实数据加载统计与离线模拟流水线。
+1. 以上 5 套 Benchmark 均未在真实付费 LLM API 上跑全量评测；真实模型仅运行过 12 题 `--smoke` 连通性验证，全量流程仅验证了源码核对、本地真实数据加载统计与离线模拟流水线。
 2. `BEAM 500K`/`1M`/`10M` 与 `LongMemEval m_cleaned`、`MemBench 100k` 的全量逐题统计分布未逐一扫描，但已确认路径与 adapter 分支存在。
+
+## 上游开源许可核查记录
+
+基于仓库 `third_party/benchmarks/` 上游快照核查结果：
+
+| 上游仓库 | 快照依据 | 许可状态 |
+|---|---|---|
+| `locomo-main` | `third_party/benchmarks/locomo-main/LICENSE.txt` | **CC BY-NC 4.0**（非商业使用；部分原始资源条款仍适用上游说明） |
+| `LongMemEval-main` | `third_party/benchmarks/LongMemEval-main/LICENSE` | **MIT** |
+| `BEAM` | `third_party/benchmarks/BEAM/LICENSE` | **MIT** |
+| `Membench-main` | `third_party/benchmarks/Membench-main/README.md` | README 徽章标注 **MIT**，仓库内无独立 `LICENSE` 文件；数据集再分发条款未独立核实 |
+| `HaluMem-main` | `third_party/benchmarks/HaluMem-main/README.md` | **CC-BY-NC-ND 4.0**（非商业、禁止衍生） |

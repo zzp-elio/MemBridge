@@ -1,4 +1,4 @@
-"""MemBridge 命令行入口 (`membridge` / `memory-benchmark` / `python -m memory_benchmark`)。
+"""MemBridge 命令行入口 (`membridge` / `python -m memory_benchmark`)。
 
 提供阶段解耦子命令架构：
 1. `run`：一站式单基准 (`-b locomo`) 或五基准融合套件 (`-b all`) 全流程评测；
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import subprocess
@@ -54,6 +55,12 @@ from memory_benchmark.runners.prediction import (
     run_predictions,
 )
 from memory_benchmark.storage import RunContext
+from memory_benchmark.utils.run_logger import (
+    ExperimentProgress,
+    format_run_banner,
+    redact_url,
+    sanitize_log_text,
+)
 
 _SUBCOMMANDS = {"run", "ingest", "query", "answer", "eval", "aggregate"}
 
@@ -372,6 +379,8 @@ def _run_evaluations(
     prof: BenchmarkProfile,
     max_workers: int,
     project_root: Path,
+    progress: ExperimentProgress | None = None,
+    remove_progress_on_finish: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     for m in metrics:
         if m.strip().lower().replace("-", "_") in {"llm_judge", "judge"} and not prof.judge_llm.api_key.strip():
@@ -393,6 +402,8 @@ def _run_evaluations(
                 expected_benchmark=benchmark_name,
                 max_workers=max(1, max_workers),
                 protocol_snapshot=eval_snapshot,
+                progress=progress,
+                remove_progress_on_finish=remove_progress_on_finish,
             )
         )
         for m in metrics
@@ -433,13 +444,34 @@ def _handle_answer(args: argparse.Namespace, app_cfg: AppConfig) -> int:
     bench_name = args.benchmark or str(manifest.get("benchmark_name") or "locomo")
     prof = app_cfg.profile(bench_name)
     reader = _build_reader(args, prof)
-    summary = run_offline_answer(
-        run_dir,
-        reader,
-        expected_benchmark=args.benchmark,
-        max_workers=max(1, args.max_workers),
-        answer_protocol_snapshot=prof.protocol_snapshot(),
-    )
+    workers = max(1, args.max_workers)
+    with ExperimentProgress() as progress:
+        progress.print_line(
+            format_run_banner(
+                action="answer",
+                benchmark=bench_name,
+                variant=str(manifest.get("benchmark_variant") or prof.default_variant),
+                run_id=str(manifest.get("run_id") or run_dir.name),
+                questions=(
+                    int(manifest["expected_questions"])
+                    if manifest.get("expected_questions") is not None
+                    else None
+                ),
+                workers=workers,
+                models=[("answer_model", reader.client.model_name)],
+            )
+        )
+        summary = run_offline_answer(
+            run_dir,
+            reader,
+            expected_benchmark=args.benchmark,
+            max_workers=workers,
+            answer_protocol_snapshot=prof.protocol_snapshot(),
+            progress=progress,
+        )
+        progress.print_line(
+            f"[answer] {bench_name} done: {summary.completed_questions}/{summary.total_questions} questions answered"
+        )
     print(json.dumps({"offline_answer": asdict(summary)}, ensure_ascii=False, indent=2, default=str))
     return 1 if summary.failed_conversations else 0
 
@@ -467,6 +499,17 @@ def _warn_undecidable_if_any(eval_summaries: list[dict[str, Any]]) -> None:
         )
 
 
+def _format_eval_metrics_summary(eval_summaries: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for item in eval_summaries:
+        name = str(item.get("metric_name") or "metric")
+        score = item.get("mean_score")
+        score_text = f"{float(score):.4f}" if isinstance(score, (int, float)) else "n/a"
+        suffix = "*" if item.get("provisional") else ""
+        parts.append(f"{name}={score_text}{suffix}")
+    return " ".join(parts)
+
+
 def _handle_eval(args: argparse.Namespace, app_cfg: AppConfig) -> int:
     run_dir = _resolve_run_dir(args.run_dir, app_cfg.outputs_root)
     manifest_file = run_dir / "manifest.json"
@@ -476,15 +519,35 @@ def _handle_eval(args: argparse.Namespace, app_cfg: AppConfig) -> int:
     bench_name = args.benchmark or str(manifest.get("benchmark_name") or "locomo")
     prof = app_cfg.profile(bench_name)
     metrics = _resolve_metrics(args.metrics, prof)
+    uses_judge = any(m.strip().lower().replace("-", "_") in {"llm_judge", "judge"} for m in metrics)
+    workers = max(1, args.max_workers)
 
-    eval_summaries, native_report = _run_evaluations(
-        run_dir=run_dir,
-        benchmark_name=bench_name,
-        metrics=metrics,
-        prof=prof,
-        max_workers=args.max_workers,
-        project_root=app_cfg.project_root,
-    )
+    with ExperimentProgress() as progress:
+        progress.print_line(
+            format_run_banner(
+                action="eval",
+                benchmark=bench_name,
+                variant=str(manifest.get("benchmark_variant") or prof.default_variant),
+                run_id=str(manifest.get("run_id") or run_dir.name),
+                questions=(
+                    int(manifest["expected_questions"])
+                    if manifest.get("expected_questions") is not None
+                    else None
+                ),
+                workers=workers,
+                models=[("judge_model", prof.judge_llm.model)] if uses_judge else [("metrics", ",".join(metrics))],
+            )
+        )
+        eval_summaries, native_report = _run_evaluations(
+            run_dir=run_dir,
+            benchmark_name=bench_name,
+            metrics=metrics,
+            prof=prof,
+            max_workers=args.max_workers,
+            project_root=app_cfg.project_root,
+            progress=progress,
+        )
+        progress.print_line(f"[eval] {bench_name} done: {_format_eval_metrics_summary(eval_summaries)}")
     _warn_undecidable_if_any(eval_summaries)
     print(
         json.dumps(
@@ -515,6 +578,9 @@ def _execute_single_benchmark(
     benchmark_name: str,
     variant_override: str | None,
     run_id_override: str | None,
+    progress: ExperimentProgress | None = None,
+    remove_progress_on_finish: bool = False,
+    suite_prefix: str = "",
 ) -> tuple[dict[str, Any], int]:
     prof = app_cfg.profile(benchmark_name)
     resolved_variant = (
@@ -618,7 +684,7 @@ def _execute_single_benchmark(
         "judge_model": prof.judge_llm.model,
         "prompt_sha256": prof.prompts.prompt_sha256(),
         "git_commit": _git_commit(Path(app_cfg.project_root)),
-        "server_url": args.server_url,
+        "server_url": redact_url(args.server_url),
         "timeout_seconds": getattr(args, "timeout_seconds", None) or 1800.0,
     }
     memory_server_meta = {
@@ -626,54 +692,123 @@ def _execute_single_benchmark(
         "declared_method": getattr(args, "server_method", None),
         "declared_version": getattr(args, "server_version", None),
     }
-
-    pred_summary = run_predictions(
-        dataset,
-        provider,
-        run_ctx,
-        policy=policy,
-        answer_reader=reader,
-        benchmark_variant=benchmark_variant,
-        manifest_extra=manifest_extra,
-        protocol_snapshot=prof.protocol_snapshot(),
-        shared_baseline=app_cfg.shared_protocol_baseline(),
-        memory_server_meta=memory_server_meta,
-        is_smoke=smoke_enabled,
+    resolved_metrics = _resolve_metrics(getattr(args, "metrics", None), prof) if args.subcommand == "run" else []
+    uses_judge = args.subcommand == "run" and any(
+        m.strip().lower().replace("-", "_") in {"llm_judge", "judge"} for m in resolved_metrics
     )
+    banner_models: list[tuple[str, str]] = []
+    if reader is not None:
+        banner_models.append(("answer_model", reader.client.model_name))
+    if uses_judge:
+        banner_models.append(("judge_model", prof.judge_llm.model))
 
-    if args.subcommand == "ingest":
-        payload = {
-            "ingest_summary": {
-                "run_id": pred_summary.run_id,
-                "dataset_name": pred_summary.dataset_name,
-                "total_conversations": pred_summary.total_conversations,
-                "completed_conversations": pred_summary.completed_conversations,
-                "failed_conversations": pred_summary.failed_conversations,
-                "resumed": bool(pred_summary.metadata.get("resumed", False)),
-                "efficiency_metrics": pred_summary.efficiency_metrics,
+    conv_count = len(dataset.conversations)
+    sess_count = sum(len(conv.sessions) for conv in dataset.conversations)
+    q_count = sum(len(conv.questions) for conv in dataset.conversations)
+
+    owned_progress = progress is None
+    active_progress = ExperimentProgress() if owned_progress else progress
+    progress_ctx = active_progress if owned_progress else nullcontext(active_progress)
+
+    with progress_ctx:
+        action_name = "smoke" if (smoke_enabled and args.subcommand == "run") else args.subcommand
+        if suite_prefix:
+            streaming_tag = " streaming" if is_streaming else ""
+            active_progress.print_line(
+                f"{suite_prefix}{benchmark_name}/{benchmark_variant}{streaming_tag} | "
+                f"run_id={run_id} | convs={conv_count} | sessions={sess_count} | questions={q_count}",
+                style="cyan",
+            )
+        else:
+            banner = format_run_banner(
+                action=action_name,
+                benchmark=benchmark_name,
+                variant=benchmark_variant,
+                run_id=run_id,
+                conversations=conv_count,
+                sessions=sess_count if not is_query_only else None,
+                questions=q_count if not is_ingest_only else None,
+                workers=policy.max_workers,
+                models=banner_models,
+                server_url=args.server_url if args.method != "mock" else "mock://local",
+                server_method=memory_server_meta.get("declared_method"),
+                server_version=memory_server_meta.get("declared_version"),
+                streaming=is_streaming,
+                resume=is_ingest_resume,
+            )
+            active_progress.print_line(banner, style="bold cyan")
+
+        pred_summary = run_predictions(
+            dataset,
+            provider,
+            run_ctx,
+            policy=policy,
+            answer_reader=reader,
+            benchmark_variant=benchmark_variant,
+            manifest_extra=manifest_extra,
+            protocol_snapshot=prof.protocol_snapshot(),
+            shared_baseline=app_cfg.shared_protocol_baseline(),
+            memory_server_meta=memory_server_meta,
+            is_smoke=smoke_enabled,
+            progress=active_progress,
+            remove_progress_on_finish=remove_progress_on_finish,
+        )
+
+        if args.subcommand == "ingest":
+            active_progress.print_line(
+                f"{suite_prefix}[ingest] {benchmark_name} finished: "
+                f"convs={pred_summary.completed_conversations}/{pred_summary.total_conversations} "
+                f"failed={pred_summary.failed_conversations}"
+            )
+            payload = {
+                "ingest_summary": {
+                    "run_id": pred_summary.run_id,
+                    "dataset_name": pred_summary.dataset_name,
+                    "total_conversations": pred_summary.total_conversations,
+                    "completed_conversations": pred_summary.completed_conversations,
+                    "failed_conversations": pred_summary.failed_conversations,
+                    "resumed": bool(pred_summary.metadata.get("resumed", False)),
+                    "efficiency_metrics": pred_summary.efficiency_metrics,
+                }
             }
-        }
-        return payload, (1 if pred_summary.failed_conversations else 0)
+            return payload, (1 if pred_summary.failed_conversations else 0)
 
-    if args.subcommand == "query":
-        return {"prediction": asdict(pred_summary)}, (1 if pred_summary.failed_conversations else 0)
+        if args.subcommand == "query":
+            active_progress.print_line(
+                f"{suite_prefix}[query] {benchmark_name} finished: "
+                f"convs={pred_summary.completed_conversations}/{pred_summary.total_conversations} "
+                f"questions={pred_summary.completed_questions}/{pred_summary.total_questions} "
+                f"failed={pred_summary.failed_conversations}"
+            )
+            return {"prediction": asdict(pred_summary)}, (1 if pred_summary.failed_conversations else 0)
 
-    metrics = _resolve_metrics(getattr(args, "metrics", None), prof)
-    eval_summaries, native_report = _run_evaluations(
-        run_dir=run_ctx.run_dir,
-        benchmark_name=benchmark_name,
-        metrics=metrics,
-        prof=prof,
-        max_workers=args.max_workers,
-        project_root=app_cfg.project_root,
-    )
+        eval_summaries, native_report = _run_evaluations(
+            run_dir=run_ctx.run_dir,
+            benchmark_name=benchmark_name,
+            metrics=resolved_metrics,
+            prof=prof,
+            max_workers=args.max_workers,
+            project_root=app_cfg.project_root,
+            progress=active_progress,
+            remove_progress_on_finish=remove_progress_on_finish,
+        )
+        rc = 1 if (pred_summary.failed_conversations or _judge_error_count(eval_summaries) > 0) else 0
+        status_word = "done" if rc == 0 else "completed_with_failures"
+        active_progress.print_line(
+            f"{suite_prefix}[{benchmark_name}] {status_word}: "
+            f"convs={pred_summary.completed_conversations}/{pred_summary.total_conversations} "
+            f"questions={pred_summary.completed_questions}/{pred_summary.total_questions} "
+            f"failed={pred_summary.failed_conversations} "
+            f"{_format_eval_metrics_summary(eval_summaries)}",
+            style="green" if rc == 0 else "yellow",
+        )
+
     _warn_undecidable_if_any(eval_summaries)
     payload = {
         "prediction": asdict(pred_summary),
         "evaluations": eval_summaries,
         "native_report": native_report,
     }
-    rc = 1 if (pred_summary.failed_conversations or _judge_error_count(eval_summaries) > 0) else 0
     return payload, rc
 
 
@@ -687,41 +822,124 @@ def _handle_run_all(args: argparse.Namespace, app_cfg: AppConfig) -> int:
     smoke_enabled = bool(getattr(args, "smoke", False))
     suite_label = "smoke_suite" if smoke_enabled else "suite"
     base_run_id = _validate_run_id(args.run_id or generate_run_id(suite_label, args.method))
+    default_prof = app_cfg.profile("default")
+    use_fake_answer = bool(getattr(args, "mock_llm", False)) or args.method == "mock"
+    banner_models = [
+        ("answer_model", "fake-answer-llm" if use_fake_answer else default_prof.answer_llm.model),
+        ("judge_model", default_prof.judge_llm.model),
+    ]
+    workers = max(1, int(args.max_workers))
+    total_benchmarks = len(suite_cfg.benchmarks)
+    bench_names = list(suite_cfg.benchmarks.keys())
 
     benchmark_results: dict[str, Any] = {}
     run_dirs: list[Path] = []
     any_failure = False
+    completed_clean = 0
+    failed_benches = 0
 
-    for bench_name, spec in suite_cfg.benchmarks.items():
-        bench_run_id = f"{base_run_id}__{bench_name}"
-        payload, rc = _execute_single_benchmark(
-            args=args,
-            app_cfg=app_cfg,
-            benchmark_name=bench_name,
-            variant_override=spec.variant,
-            run_id_override=bench_run_id,
+    with ExperimentProgress() as progress:
+        progress.print_line(
+            format_run_banner(
+                action="smoke-suite" if smoke_enabled else "suite",
+                benchmark=f"all ({', '.join(bench_names)})",
+                variant=suite_cfg.suite_name,
+                run_id=base_run_id,
+                workers=workers,
+                models=banner_models,
+                server_url=args.server_url if args.method != "mock" else "mock://local",
+                server_method=getattr(args, "server_method", None),
+                server_version=getattr(args, "server_version", None),
+            ),
+            style="bold cyan",
         )
-        benchmark_results[bench_name] = payload
-        run_dirs.append(Path(app_cfg.outputs_root) / bench_run_id)
-        if rc != 0:
-            any_failure = True
+        suite_task = progress.begin_stage(
+            "MemBridge Suite",
+            total=total_benchmarks,
+            meta=f"pending={total_benchmarks} workers={workers}",
+        )
+        suite_finished_normally = False
+        try:
+            for idx, (bench_name, spec) in enumerate(suite_cfg.benchmarks.items(), start=1):
+                bench_run_id = f"{base_run_id}__{bench_name}"
+                progress.update_stage(
+                    suite_task,
+                    meta=f"running={bench_name} ok={completed_clean} fail={failed_benches}",
+                )
+                payload, rc = _execute_single_benchmark(
+                    args=args,
+                    app_cfg=app_cfg,
+                    benchmark_name=bench_name,
+                    variant_override=spec.variant,
+                    run_id_override=bench_run_id,
+                    progress=progress,
+                    remove_progress_on_finish=True,
+                    suite_prefix=f"[{idx}/{total_benchmarks}] ",
+                )
+                benchmark_results[bench_name] = payload
+                run_dirs.append(Path(app_cfg.outputs_root) / bench_run_id)
+                if rc == 0:
+                    completed_clean += 1
+                    progress.update_stage(
+                        suite_task,
+                        advance=1,
+                        meta=f"done={bench_name} ok={completed_clean} fail={failed_benches}",
+                    )
+                else:
+                    any_failure = True
+                    failed_benches += 1
+                    progress.update_stage(
+                        suite_task,
+                        advance=0,
+                        meta=f"failed={bench_name} ok={completed_clean} fail={failed_benches}",
+                        force_plain=True,
+                    )
+            suite_finished_normally = True
+        finally:
+            remaining = max(0, total_benchmarks - completed_clean - failed_benches)
+            suite_parts: list[str] = []
+            if failed_benches > 0:
+                suite_parts.append(f"fail={failed_benches}")
+            if remaining > 0:
+                suite_parts.append(f"remaining={remaining}")
+            progress.finish_stage(
+                suite_task,
+                status=(
+                    "interrupted"
+                    if not suite_finished_normally
+                    else ("completed_with_failures" if any_failure else "completed")
+                ),
+                meta=" ".join(suite_parts),
+            )
 
-    smoke_enabled = bool(getattr(args, "smoke", False))
-    is_mock = (args.method == "mock") or bool(getattr(args, "mock_llm", False))
-    truncated = bool(
-        smoke_enabled
-        or getattr(args, "max_conversations", None)
-        or getattr(args, "max_questions", None)
-        or getattr(args, "max_sessions", None)
-        or getattr(args, "max_turns", None)
-    )
-    agg_out = Path(app_cfg.outputs_root) / f"{base_run_id}_aggregate.json"
-    fusion_report = aggregate_suite_runs(
-        run_dirs,
-        project_root=app_cfg.project_root,
-        allow_diagnostic=smoke_enabled or is_mock or truncated or any_failure,
-        output_path=agg_out,
-    )
+        is_mock = (args.method == "mock") or bool(getattr(args, "mock_llm", False))
+        truncated = bool(
+            smoke_enabled
+            or getattr(args, "max_conversations", None)
+            or getattr(args, "max_questions", None)
+            or getattr(args, "max_sessions", None)
+            or getattr(args, "max_turns", None)
+        )
+        agg_out = Path(app_cfg.outputs_root) / f"{base_run_id}_aggregate.json"
+        fusion_report = aggregate_suite_runs(
+            run_dirs,
+            project_root=app_cfg.project_root,
+            allow_diagnostic=smoke_enabled or is_mock or truncated or any_failure,
+            output_path=agg_out,
+        )
+        overall_micro = fusion_report.get("overall_micro_score")
+        micro_text = f"{float(overall_micro):.4f}" if isinstance(overall_micro, (int, float)) else "n/a"
+        mode_tag = "formal" if fusion_report.get("formal_eligible") else "diagnostic/provisional"
+        try:
+            display_agg = str(agg_out.resolve().relative_to(Path(app_cfg.project_root).expanduser().resolve()))
+        except ValueError:
+            display_agg = str(agg_out)
+        progress.print_line(
+            f"[suite] aggregate ({mode_tag}): overall_micro={micro_text} "
+            f"scored={fusion_report.get('question_counts', {}).get('scored_mapped_questions')}/"
+            f"{fusion_report.get('question_counts', {}).get('expected_mapped_questions')} -> {display_agg}",
+            style="bold green" if not any_failure else "bold yellow",
+        )
     print(
         json.dumps(
             {
@@ -786,10 +1004,10 @@ def main(argv: list[str] | None = None) -> int:
         return rc
 
     except KeyboardInterrupt:
-        print("\nAborted by user.")
+        print("\nAborted by user.", file=sys.stderr)
         return 130
     except (MemoryBenchmarkError, RuntimeError, OSError) as exc:
-        print(f"Error: {exc}")
+        print(f"Error: {sanitize_log_text(exc, max_len=600)}", file=sys.stderr)
         return 2
 
 

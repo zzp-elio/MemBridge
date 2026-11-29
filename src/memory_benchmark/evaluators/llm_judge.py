@@ -325,6 +325,7 @@ class LLMJudgeEvaluator:
     completion_fn: Any | None = None
     equivalence_fn: Any | None = None
     metric_name: str = "llm_judge"
+    on_retry: Any | None = field(default=None, repr=False)
     _client: Any = field(default=None, init=False, repr=False)
     _client_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -369,6 +370,7 @@ class LLMJudgeEvaluator:
             kwargs["max_tokens"] = self.llm_props.max_tokens
 
         max_attempts = 4
+        endpoint_kind = "judge_llm_json" if json_mode else "judge_llm_event_equiv"
         for attempt in range(max_attempts):
             try:
                 resp = client.chat.completions.create(**kwargs)
@@ -377,6 +379,20 @@ class LLMJudgeEvaluator:
             except Exception as exc:
                 if attempt < max_attempts - 1:
                     sleep_s = min(1.5 ** attempt, 8.0)
+                    if callable(self.on_retry):
+                        try:
+                            self.on_retry(
+                                {
+                                    "endpoint": endpoint_kind,
+                                    "attempt": attempt + 1,
+                                    "next_attempt": attempt + 2,
+                                    "max_attempts": max_attempts,
+                                    "wait_seconds": sleep_s,
+                                    "reason": f"{type(exc).__name__}: {exc}",
+                                }
+                            )
+                        except Exception:
+                            pass
                     time.sleep(sleep_s)
                 else:
                     raise

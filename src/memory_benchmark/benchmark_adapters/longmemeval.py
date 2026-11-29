@@ -33,7 +33,6 @@ LONGMEMEVAL_VARIANT_PATHS: dict[str, Path] = {
     "s_cleaned": Path("data/longmemeval/longmemeval_s_cleaned.json"),
     "m_cleaned": Path("data/longmemeval/longmemeval_m_cleaned.json"),
 }
-LONGMEMEVAL_SOURCE_PATH = str(LONGMEMEVAL_VARIANT_PATHS["s_cleaned"])
 PRIVATE_MESSAGE_KEYS = {
     "answer",
     "answer_session_ids",

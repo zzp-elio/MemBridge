@@ -252,7 +252,9 @@ outputs/<run_id>/
     answer_prompts.prediction.jsonl # formatted_memory、实际 prompt、检索耗时/长度
     method_predictions.jsonl        # 逐题答案及实际 Answer usage
     answer_scores.<metric>.jsonl    # 逐题分数、verdict、异常标记、评分配置关联
-  logs/                             # 过程及失败信息（脱敏）
+  logs/
+    run.log                         # 脱敏运行日志（含 DEBUG 交互细节与终端告警/完成摘要）
+    events.jsonl                    # 脱敏结构化事件流
   summaries/                        # 原生报告及效率统计
 ```
 
@@ -275,7 +277,7 @@ configs/
 
 ## 8. CLI 与复用关系
 
-下表列出各 CLI 子命令的职责及外部调用。完整参数见 [README](../README_zh.md)。
+下表列出各 CLI 子命令的职责及外部调用。完整参数、HTTP JSON 示例与产物目录见 [CLI 参数、协议与产物参考](guide/cli-and-artifacts.md)；交互进度条与日志仅输出到 `stderr` 及 `logs/`，保持 `stdout` 仅输出 JSON。
 
 | 命令 | 访问 Memory Server | Answer LLM | Judge（如需要） | 作用 |
 |---|---|---|---|---|

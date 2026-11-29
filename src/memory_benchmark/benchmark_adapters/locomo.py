@@ -325,12 +325,3 @@ def _answer_to_text(value: object) -> str:
     if isinstance(value, (list, dict)):
         return json.dumps(value, ensure_ascii=False, sort_keys=True)
     return str(value).strip()
-
-
-def _evidence_to_list(value: object) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, list):
-        return [str(item) for item in value if str(item).strip()]
-    text = str(value).strip()
-    return [text] if text else []

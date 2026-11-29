@@ -33,43 +33,6 @@ class DatasetNotFoundError(MemoryBenchmarkError):
         self.relative_path = relative_path
 
 
-class UnknownBenchmarkError(MemoryBenchmarkError):
-    """请求了当前 registry 未注册的 benchmark。"""
-
-    def __init__(self, benchmark: str, supported: list[str]):
-        """构造未知 benchmark 错误。
-
-        输入:
-            benchmark: 用户请求但未注册的 benchmark 名称。
-            supported: 当前 registry 支持的 benchmark 名称列表。
-
-        输出:
-            None。异常消息会列出可用 benchmark，便于修正命令。
-        """
-
-        supported_text = ", ".join(supported) if supported else "<none>"
-        super().__init__(f"Unknown benchmark '{benchmark}'. Supported: {supported_text}")
-        self.benchmark = benchmark
-        self.supported = supported
-
-
-class AdapterAlreadyRegisteredError(MemoryBenchmarkError):
-    """同名 benchmark adapter 重复注册。"""
-
-    def __init__(self, benchmark: str):
-        """构造重复注册错误。
-
-        输入:
-            benchmark: 重复注册的 benchmark 名称。
-
-        输出:
-            None。异常消息会指出冲突名称。
-        """
-
-        super().__init__(f"Benchmark adapter already registered: {benchmark}")
-        self.benchmark = benchmark
-
-
 class ConfigurationError(MemoryBenchmarkError):
     """项目运行配置缺失或格式不合法。"""
 

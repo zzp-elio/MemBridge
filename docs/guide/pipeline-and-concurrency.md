@@ -24,7 +24,7 @@ flowchart TD
 
 - 默认 `--max-workers 1`（串行执行）；当 `max_workers > 1` 时，仅通过 `ThreadPoolExecutor` 在**不同 Conversation** 之间并发，每个 Worker 内部严格同步串行推进同一 `isolation_key` 下的所有 `ingest` / `retrieve`。
 - **按 Conversation 增量保存**：每当主线程从循环或 `as_completed` 收到一个完成的 Conversation，立刻由主线程单一写入方经 `JsonlWriter` 将其预测记录和检索上下文追加写入 `method_predictions.jsonl` 与 `answer_prompts.prediction.jsonl` 并更新 `conversation_status.json`；执行结束（包括异常进入 `finally`）后按原始数据集索引排序，执行原子覆盖写回 `atomic_write_jsonl` 保证对外产物确定性有序。
-- **单任务故障隔离**：某个 Conversation 失败记录到 `conversation_status.json` 和 `logs/events.jsonl`，不阻断同一批次其余 Conversation 的执行（当全部 Conversation 均失败时抛首个异常中止）。
+- **单任务故障隔离与可观测性**：某个 Conversation 失败记录到 `conversation_status.json`、脱敏后的 `logs/events.jsonl` 与 `logs/run.log`，不阻断同一批次其余 Conversation 的执行（当全部 Conversation 均失败时抛首个异常中止）。[`RunLogger` & `ExperimentProgress`](../../src/memory_benchmark/utils/run_logger.py) 统一向 `stderr` 输出交互式 Rich 进度条（非 TTY/CI 自动降级为节流纯文本），`stdout` 保持纯净 JSON 输出。
 
 ## 3. Answer 生成与双模式 Judge 评分
 
