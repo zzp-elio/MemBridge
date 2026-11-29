@@ -22,6 +22,15 @@
 !tests/**
 !examples/
 !examples/**
+!integrations/
+!integrations/__init__.py
+!integrations/mem0/
+!integrations/mem0/**
+integrations/mem0/.env
+integrations/mem0/data/
+integrations/mem0/*.db
+integrations/mem0/*.db-*
+integrations/mem0/.venv/
 !.github/
 !.github/**
 # Never track editor, bytecode, or setuptools metadata inside the allowlist.

@@ -1,0 +1,53 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.15.3
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6333 && echo ok'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  mem0:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:${MEM0_PORT:-8002}:8000"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    environment:
+      MEM0_TELEMETRY: "false"
+      MEM0_DATA_DIR: "/app/data"
+      QDRANT_HOST: "qdrant"
+      QDRANT_PORT: "6333"
+      QDRANT_COLLECTION_NAME: "${QDRANT_COLLECTION_NAME:-membridge_mem0}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      MEM0_LLM_MODEL: "${MEM0_LLM_MODEL:-gpt-4o-mini}"
+      MEM0_LLM_TEMPERATURE: "${MEM0_LLM_TEMPERATURE:-0.1}"
+      MEM0_EMBEDDER_PROVIDER: "${MEM0_EMBEDDER_PROVIDER:-openai}"
+      MEM0_EMBEDDER_MODEL: "${MEM0_EMBEDDER_MODEL:-text-embedding-3-small}"
+      MEM0_EMBEDDER_API_KEY: "${MEM0_EMBEDDER_API_KEY:-}"
+      MEM0_EMBEDDER_BASE_URL: "${MEM0_EMBEDDER_BASE_URL:-}"
+      MEM0_EMBEDDING_DIMS: "${MEM0_EMBEDDING_DIMS:-}"
+      MEM0_TOP_K: "${MEM0_TOP_K:-20}"
+      MEM0_THRESHOLD: "${MEM0_THRESHOLD:-0.1}"
+    volumes:
+      - mem0_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+volumes:
+  qdrant_data:
+  mem0_data:

@@ -202,7 +202,7 @@ Retrieves relevant memories based on the test query and isolation key. Returns p
 - Multi-process services must share consistent memory storage. The server's web framework, storage backend, and connection pool are implementation choices.
 - For staged execution, the integrator is responsible for preserving ingested memory.
 
-See [reference server](examples/memory_server.py) and the [pipeline guide](docs/guide/pipeline-and-concurrency.md).
+See [examples/memory_server.py](examples/memory_server.py) (minimal in-memory protocol stub) and [integrations/mem0/app.py](integrations/mem0/app.py) (Mem0 OSS 2.0.4 black-box HTTP wrapper reference), plus the [pipeline guide](docs/guide/pipeline-and-concurrency.md).
 
 ## Download benchmark data
 
@@ -280,7 +280,8 @@ Useful when session ingestion is expensive and you want to separate ingestion (`
 - **Supported Benchmarks**: Static benchmarks (`locomo`, `longmemeval`, `beam`, `membench`) ONLY.
 - **Streaming Exception (`halumem`)**: `halumem` requires strict interleaved `ingest -> retrieve` causality per `after_session_id` and **rejects `ingest` and `query`** before launch; use `membridge run -b halumem ...`.
 - **Reuse requirements**: use the same run ID and dataset, complete ingestion, and preserve the corresponding memory state. MemBridge checks local experiment records; the integrator maintains server state.
-- **Declaration Inheritance & URL Warning**: If `query` omits `--server-method` / `--server-version`, it inherits the `ingest` declaration automatically; passing a conflicting explicit declaration raises `ConfigurationError`. If `--server-url` differs from `ingest`, `query` emits a warning to `stderr` without blocking.
+- **Explicit static `ingest --resume`**: Supported ONLY for **incomplete** standalone static `ingest` runs (completed `ingest`, directories with `query`/`answer`/`eval` stages, non-`ingest` runs such as `run`/`smoke`, and streaming `halumem` are rejected). You must supply the original `--run-id` and ensure the server implements persistent `(isolation_key, session_id)` idempotency and retains prior memory state + completion records. MemBridge replays all sessions from the beginning in original order so the server skips already processed batches. Note: memory storage and idempotency records are typically non-atomic across stores, so partial side effects on failed batches are not guaranteed rolled back—use a new `--run-id` or reset server state if unsafe to replay. Resumed ingest latencies include duplicate-skip responses and should not be treated as cold-start ingest throughput.
+- **Declaration Inheritance & URL Warning**: If `query` or `ingest --resume` omits `--server-method` / `--server-version`, it inherits the prior `ingest` declaration automatically; conflicting explicit declarations raise `ConfigurationError`. If `--server-url` differs from `ingest`, a warning is emitted to `stderr` so you can verify remote state consistency.
 
 ```bash
 # Stage 1: Ingest static conversation history (0 Answer / 0 Judge LLM calls)
@@ -288,6 +289,14 @@ uv run membridge ingest \
   -b beam \
   -u http://127.0.0.1:8002 \
   --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_beam_staged
+
+# Optional replay if Stage 1 failed partway and the server supports persistent (isolation_key, session_id) idempotency:
+uv run membridge ingest \
+  --resume \
+  -b beam \
+  -u http://127.0.0.1:8002 \
   -w 4 \
   --run-id mymem_beam_staged
 
@@ -370,7 +379,7 @@ Scores and efficiency are reported separately. Undecidable or failed judgments r
 
 ## Experiment outputs
 
-Every run isolates outputs inside its own `outputs/<run_id>/` directory. `run` and `ingest` refuse to overwrite a non-empty run directory. Use `query` to reuse a completed ingestion run:
+Every run isolates outputs inside its own `outputs/<run_id>/` directory. `run` and fresh `ingest` refuse to overwrite a non-empty run directory. Use `query` (after completion) or explicit `ingest --resume` (for incomplete static ingest) to reuse the verified `ingest` directory:
 
 ```text
 outputs/<run_id>/
@@ -411,11 +420,12 @@ When running `-b all`, MemBridge creates one child directory per suite benchmark
 | `--benchmark` | `-b` | `locomo` | `locomo`, `longmemeval`, `halumem`, `beam`, `membench`, `all` (`run`) | Target benchmark or `all` for full 5-benchmark suite. |
 | `--variant` | `-V` | Profile default | `locomo10`, `s_cleaned`, `100k`, `0_10k`, `medium` | Dataset variant for single-benchmark commands (cannot combine with `-b all`). |
 | `--smoke` | - | `False` | Flag | Run curated packaged 5-benchmark raw smoke fixtures (`formal_eligible=false`). |
-| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | HTTP base URL of the Memory Server under test (`query` warns on `stderr` if changed). |
-| `--server-method` | - | `None` (`undeclared` on `run`/`ingest`; inherited on `query`) | String (e.g., `mem0`) | Caller-declared Memory Server name saved in `manifest.json` (formal `aggregate` rejects `undeclared`). |
-| `--server-version` | - | `None` (`undeclared` on `run`/`ingest`; inherited on `query`) | String (e.g., `v1.2`) | Caller-declared Memory Server version/config id saved in `manifest.json` (formal `aggregate` rejects `undeclared`). |
+| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | HTTP base URL of the Memory Server under test (`query` / `ingest --resume` warns on `stderr` if changed). |
+| `--server-method` | - | `None` (`undeclared` on `run`/`ingest`; inherited on `query`/`ingest --resume`) | String (e.g., `mem0`) | Caller-declared Memory Server name saved in `manifest.json` (formal `aggregate` rejects `undeclared`). |
+| `--server-version` | - | `None` (`undeclared` on `run`/`ingest`; inherited on `query`/`ingest --resume`) | String (e.g., `v1.2`) | Caller-declared Memory Server version/config id saved in `manifest.json` (formal `aggregate` rejects `undeclared`). |
 | `--max-workers` | `-w` | `1` | Integer (e.g., `4`, `10`) | Concurrent conversation workers; outputs are persisted per conversation and sorted deterministically. |
-| `--run-id` | - | Auto-generated unique id | String (e.g., `exp_locomo_01`) | Experiment id under `outputs/{run_id}/`. Occupied directories fail (`query` requires existing `ingest` `--run-id`). |
+| `--run-id` | - | Auto-generated unique id | String (e.g., `exp_locomo_01`) | Experiment id under `outputs/{run_id}/`. Occupied directories fail (`query` and `ingest --resume` require existing `--run-id`). |
+| `--resume` | - | `False` | Flag (`ingest` only) | Explicitly replay all sessions from start for an incomplete static `ingest` run (rejected on streaming `halumem`). |
 | `--timeout-seconds` | - | `1800` | Positive float | HTTP read timeout for `/ingest` and `/retrieve`. |
 | `--print-config` | - | `False` | Flag | Print effective API-key-redacted config snapshot as JSON and exit. |
 | `--project-root` | - | `.` | Path string | Root directory path of the project. |

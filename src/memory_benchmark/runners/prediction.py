@@ -79,6 +79,7 @@ class PredictionRunPolicy:
     max_new_conversations: int | None = None
     skip_ingest: bool = False
     skip_retrieval: bool = False
+    resume_ingest: bool = False
     isolation_prefix: str | None = None
     dataset_was_truncated: bool = False
 
@@ -91,6 +92,10 @@ class PredictionRunPolicy:
         ):
             raise ConfigurationError(
                 "question_limit_per_conversation must be at least 1"
+            )
+        if self.resume_ingest and (self.skip_ingest or not self.skip_retrieval):
+            raise ConfigurationError(
+                "resume_ingest is only supported for static ingest (skip_retrieval=True, skip_ingest=False)"
             )
 
 
@@ -349,65 +354,83 @@ def compute_dataset_sha256(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _verify_prior_ingest_for_query(
+def _verify_prior_ingest_identity(
     *,
+    action: str,
     paths: ExperimentPaths,
+    run_id: str,
     dataset_name: str,
     benchmark_variant: str,
     dataset_sha256: str,
     question_set_sha256: str,
-    conversations: list[Conversation],
+    expected_conversations: int,
+    expected_questions: int,
     provider_method: str,
     memory_server_meta: dict[str, Any] | None,
     is_smoke: bool,
     dataset_was_truncated: bool,
+    isolation_prefix: str | None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """静态 query 复用已有 ingest 空间前的本地产物一致性校验。
-
-    注意：本检查可保证 ingest 已完成且本地会话/问题集合与声明一致；无法独立证明远程服务内部状态。
-    """
+    """校验复用或重发已有静态 `ingest` 目录前的数据与服务声明身份一致性。"""
     if not paths.manifest_path.is_file():
         raise ConfigurationError(
-            f"query cannot reuse '{paths.run_dir}': prior ingest manifest.json not found. Run 'ingest' first."
+            f"{action} cannot reuse '{paths.run_dir}': prior ingest manifest.json not found. Run 'ingest' first."
         )
-    if not paths.conversation_status_path.is_file():
+    try:
+        prior_manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
         raise ConfigurationError(
-            f"query cannot reuse '{paths.run_dir}': conversation_status.json not found. Run 'ingest' first."
+            f"{action} cannot verify '{paths.run_dir}': invalid manifest.json ({exc})"
+        ) from exc
+    if not isinstance(prior_manifest, dict):
+        raise ConfigurationError(
+            f"{action} cannot verify '{paths.run_dir}': manifest.json must be a JSON object"
         )
 
-    prior_manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+    prior_run_id = prior_manifest.get("run_id")
+    if prior_run_id and str(prior_run_id) != str(run_id):
+        raise ConfigurationError(
+            f"{action} ingest mismatch: manifest run_id is '{prior_run_id}', expected '{run_id}'"
+        )
     if prior_manifest.get("benchmark_name") != dataset_name:
         raise ConfigurationError(
-            f"query ingest mismatch: manifest benchmark is '{prior_manifest.get('benchmark_name')}', expected '{dataset_name}'"
+            f"{action} ingest mismatch: manifest benchmark is '{prior_manifest.get('benchmark_name')}', expected '{dataset_name}'"
         )
     if prior_manifest.get("benchmark_variant") != benchmark_variant:
         raise ConfigurationError(
-            f"query ingest mismatch: manifest variant is '{prior_manifest.get('benchmark_variant')}', expected '{benchmark_variant}'"
+            f"{action} ingest mismatch: manifest variant is '{prior_manifest.get('benchmark_variant')}', expected '{benchmark_variant}'"
         )
     if bool(prior_manifest.get("is_smoke")) != bool(is_smoke):
         raise ConfigurationError(
-            "query ingest mismatch: smoke mode differs from prior ingest run"
+            f"{action} ingest mismatch: smoke mode differs from prior ingest run"
         )
     if bool(prior_manifest.get("dataset_was_truncated")) != bool(dataset_was_truncated):
         raise ConfigurationError(
-            "query ingest mismatch: dataset truncation / subset flags differ from prior ingest run"
+            f"{action} ingest mismatch: dataset truncation / subset flags differ from prior ingest run"
+        )
+    prior_exp_convs = prior_manifest.get("expected_conversations")
+    if prior_exp_convs is not None and int(prior_exp_convs) != int(expected_conversations):
+        raise ConfigurationError(
+            f"{action} ingest mismatch: manifest expected_conversations={prior_exp_convs}, got {expected_conversations}"
+        )
+    prior_exp_qs = prior_manifest.get("expected_questions")
+    if prior_exp_qs is not None and int(prior_exp_qs) != int(expected_questions):
+        raise ConfigurationError(
+            f"{action} ingest mismatch: manifest expected_questions={prior_exp_qs}, got {expected_questions}"
+        )
+    if (prior_manifest.get("isolation_prefix") or None) != (isolation_prefix or None):
+        raise ConfigurationError(
+            f"{action} ingest mismatch: isolation_prefix differs from prior ingest run"
         )
     prior_q_sha = prior_manifest.get("question_set_sha256")
     if not prior_q_sha or prior_q_sha != question_set_sha256:
         raise ConfigurationError(
-            "query ingest mismatch: dataset question set differs from prior ingest run"
+            f"{action} ingest mismatch: dataset question set differs from prior ingest run"
         )
     prior_d_sha = prior_manifest.get("dataset_sha256")
     if not prior_d_sha or prior_d_sha != dataset_sha256:
         raise ConfigurationError(
-            "query ingest mismatch: dataset session/turn contents or timestamps differ from prior ingest run"
-        )
-
-    ingest_stage = (prior_manifest.get("stages") or {}).get("ingest")
-    if not isinstance(ingest_stage, dict) or ingest_stage.get("status") != "completed":
-        status_val = ingest_stage.get("status") if isinstance(ingest_stage, dict) else None
-        raise ConfigurationError(
-            f"query cannot reuse '{paths.run_dir}': prior ingest stage status is '{status_val}'"
+            f"{action} ingest mismatch: dataset session/turn contents or timestamps differ from prior ingest run"
         )
 
     prior_server = prior_manifest.get("memory_server")
@@ -419,7 +442,7 @@ def _verify_prior_ingest_for_query(
     ).strip()
     if prior_provider_method and actual_provider_method != prior_provider_method:
         raise ConfigurationError(
-            f"query provider mismatch: prior ingest used '{prior_provider_method}', got '{actual_provider_method}'"
+            f"{action} provider mismatch: prior ingest used '{prior_provider_method}', got '{actual_provider_method}'"
         )
 
     prior_declared_method = str(prior_server.get("declared_method") or "undeclared")
@@ -432,8 +455,8 @@ def _verify_prior_ingest_for_query(
         resolved_method = str(req_method).strip()
         if resolved_method != prior_declared_method:
             raise ConfigurationError(
-                f"query --server-method conflict: prior ingest declared '{prior_declared_method}', "
-                f"but query specified '{resolved_method}'"
+                f"{action} --server-method conflict: prior ingest declared '{prior_declared_method}', "
+                f"but {action} specified '{resolved_method}'"
             )
     else:
         resolved_method = prior_declared_method
@@ -442,11 +465,65 @@ def _verify_prior_ingest_for_query(
         resolved_version = str(req_version).strip()
         if resolved_version != prior_declared_version:
             raise ConfigurationError(
-                f"query --server-version conflict: prior ingest declared '{prior_declared_version}', "
-                f"but query specified '{resolved_version}'"
+                f"{action} --server-version conflict: prior ingest declared '{prior_declared_version}', "
+                f"but {action} specified '{resolved_version}'"
             )
     else:
         resolved_version = prior_declared_version
+
+    return prior_manifest, {
+        "declared_method": resolved_method,
+        "declared_version": resolved_version,
+    }
+
+
+def _verify_prior_ingest_for_query(
+    *,
+    paths: ExperimentPaths,
+    run_id: str,
+    dataset_name: str,
+    benchmark_variant: str,
+    dataset_sha256: str,
+    question_set_sha256: str,
+    conversations: list[Conversation],
+    expected_questions: int,
+    provider_method: str,
+    memory_server_meta: dict[str, Any] | None,
+    is_smoke: bool,
+    dataset_was_truncated: bool,
+    isolation_prefix: str | None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """静态 query 复用已有 ingest 空间前的本地产物一致性校验。
+
+    注意：本检查可保证 ingest 已完成且本地会话/问题集合与声明一致；无法独立证明远程服务内部状态。
+    """
+    prior_manifest, server_meta = _verify_prior_ingest_identity(
+        action="query",
+        paths=paths,
+        run_id=run_id,
+        dataset_name=dataset_name,
+        benchmark_variant=benchmark_variant,
+        dataset_sha256=dataset_sha256,
+        question_set_sha256=question_set_sha256,
+        expected_conversations=len(conversations),
+        expected_questions=expected_questions,
+        provider_method=provider_method,
+        memory_server_meta=memory_server_meta,
+        is_smoke=is_smoke,
+        dataset_was_truncated=dataset_was_truncated,
+        isolation_prefix=isolation_prefix,
+    )
+    if not paths.conversation_status_path.is_file():
+        raise ConfigurationError(
+            f"query cannot reuse '{paths.run_dir}': conversation_status.json not found. Run 'ingest' first."
+        )
+
+    ingest_stage = (prior_manifest.get("stages") or {}).get("ingest")
+    if not isinstance(ingest_stage, dict) or ingest_stage.get("status") != "completed":
+        status_val = ingest_stage.get("status") if isinstance(ingest_stage, dict) else None
+        raise ConfigurationError(
+            f"query cannot reuse '{paths.run_dir}': prior ingest stage status is '{status_val}'"
+        )
 
     status_map = json.loads(paths.conversation_status_path.read_text(encoding="utf-8"))
     incomplete = [
@@ -458,10 +535,75 @@ def _verify_prior_ingest_for_query(
         raise ConfigurationError(
             f"query cannot reuse '{paths.run_dir}': conversations not completed during ingest: {', '.join(incomplete[:5])}"
         )
-    return prior_manifest, {
-        "declared_method": resolved_method,
-        "declared_version": resolved_version,
-    }
+    return prior_manifest, server_meta
+
+
+def _verify_prior_ingest_for_resume(
+    *,
+    paths: ExperimentPaths,
+    run_id: str,
+    dataset_name: str,
+    benchmark_variant: str,
+    dataset_sha256: str,
+    question_set_sha256: str,
+    conversations: list[Conversation],
+    expected_questions: int,
+    provider_method: str,
+    memory_server_meta: dict[str, Any] | None,
+    is_smoke: bool,
+    dataset_was_truncated: bool,
+    isolation_prefix: str | None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """静态 `ingest --resume` 重发前的身份与未完成状态校验。"""
+    prior_manifest, server_meta = _verify_prior_ingest_identity(
+        action="ingest --resume",
+        paths=paths,
+        run_id=run_id,
+        dataset_name=dataset_name,
+        benchmark_variant=benchmark_variant,
+        dataset_sha256=dataset_sha256,
+        question_set_sha256=question_set_sha256,
+        expected_conversations=len(conversations),
+        expected_questions=expected_questions,
+        provider_method=provider_method,
+        memory_server_meta=memory_server_meta,
+        is_smoke=is_smoke,
+        dataset_was_truncated=dataset_was_truncated,
+        isolation_prefix=isolation_prefix,
+    )
+    if bool(prior_manifest.get("streaming")):
+        raise ConfigurationError(
+            f"ingest --resume cannot resume '{paths.run_dir}': streaming benchmarks do not support staged ingest"
+        )
+    if str(prior_manifest.get("run_mode") or "") != "ingest":
+        raise ConfigurationError(
+            f"ingest --resume only supports incomplete 'ingest' runs, got run_mode='{prior_manifest.get('run_mode')}'"
+        )
+
+    stages = prior_manifest.get("stages") or {}
+    if not isinstance(stages, dict):
+        stages = {}
+    post_ingest_stages = [name for name in ("query", "answer", "eval") if name in stages]
+    if post_ingest_stages:
+        raise ConfigurationError(
+            f"ingest --resume refuses '{paths.run_dir}': downstream stages already exist ({', '.join(post_ingest_stages)})"
+        )
+    if paths.method_predictions_path.is_file() and paths.method_predictions_path.read_text(encoding="utf-8").strip():
+        raise ConfigurationError(
+            f"ingest --resume refuses '{paths.run_dir}': prediction artifacts already exist"
+        )
+    if paths.answer_prompts_path.is_file() and paths.answer_prompts_path.read_text(encoding="utf-8").strip():
+        raise ConfigurationError(
+            f"ingest --resume refuses '{paths.run_dir}': answer prompt artifacts already exist"
+        )
+
+    ingest_stage = stages.get("ingest")
+    if isinstance(ingest_stage, dict) and ingest_stage.get("status") == "completed":
+        raise ConfigurationError(
+            f"ingest --resume refused: '{paths.run_dir}' already completed ingest. Run 'query' instead."
+        )
+
+    return prior_manifest, server_meta
 
 
 def run_predictions(
@@ -494,15 +636,16 @@ def run_predictions(
         for qs in selected_questions.values()
         for q in qs
     )
-    if is_streaming and (active_policy.skip_ingest or active_policy.skip_retrieval):
+    if is_streaming and (active_policy.skip_ingest or active_policy.skip_retrieval or active_policy.resume_ingest):
         raise ConfigurationError(
-            "Streaming benchmark with after_session_id does not support split ingest/query stages; "
+            "Streaming benchmark with after_session_id does not support split ingest/query stages or ingest --resume; "
             "use interleaved 'run' or offline evaluation."
         )
 
-    paths = ExperimentPaths.create(run_context.run_dir)
+    paths = ExperimentPaths(run_dir=Path(run_context.run_dir).resolve())
     question_set_sha256 = compute_question_set_sha256(selected_conversations, selected_questions)
     dataset_sha256 = compute_dataset_sha256(selected_conversations, selected_questions)
+    expected_questions_count = sum(len(qs) for qs in selected_questions.values())
 
     prior_manifest: dict[str, Any] | None = None
     effective_server_meta = dict(memory_server_meta or {})
@@ -512,18 +655,39 @@ def run_predictions(
     if active_policy.skip_ingest:
         prior_manifest, inherited_server_meta = _verify_prior_ingest_for_query(
             paths=paths,
+            run_id=run_context.run_id,
             dataset_name=dataset.dataset_name,
             benchmark_variant=benchmark_variant,
             dataset_sha256=dataset_sha256,
             question_set_sha256=question_set_sha256,
             conversations=selected_conversations,
+            expected_questions=expected_questions_count,
             provider_method=effective_provider_method,
             memory_server_meta=effective_server_meta,
             is_smoke=is_smoke,
             dataset_was_truncated=active_policy.dataset_was_truncated,
+            isolation_prefix=active_policy.isolation_prefix,
+        )
+        effective_server_meta.update(inherited_server_meta)
+    elif active_policy.resume_ingest:
+        prior_manifest, inherited_server_meta = _verify_prior_ingest_for_resume(
+            paths=paths,
+            run_id=run_context.run_id,
+            dataset_name=dataset.dataset_name,
+            benchmark_variant=benchmark_variant,
+            dataset_sha256=dataset_sha256,
+            question_set_sha256=question_set_sha256,
+            conversations=selected_conversations,
+            expected_questions=expected_questions_count,
+            provider_method=effective_provider_method,
+            memory_server_meta=effective_server_meta,
+            is_smoke=is_smoke,
+            dataset_was_truncated=active_policy.dataset_was_truncated,
+            isolation_prefix=active_policy.isolation_prefix,
         )
         effective_server_meta.update(inherited_server_meta)
 
+    paths = ExperimentPaths.create(run_context.run_dir)
     _write_question_artifacts(
         paths=paths,
         conversations=selected_conversations,
@@ -540,12 +704,12 @@ def run_predictions(
         or (manifest_extra or {}).get("is_mock", False)
     )
     resolved_mode = run_mode or (
-        "smoke"
-        if is_smoke
+        "ingest"
+        if active_policy.skip_retrieval
         else (
-            "ingest"
-            if active_policy.skip_retrieval
-            else ("query" if active_policy.skip_ingest else "run")
+            "query"
+            if active_policy.skip_ingest
+            else ("smoke" if is_smoke else "run")
         )
     )
 
@@ -697,16 +861,29 @@ def run_predictions(
 
         finished_at = datetime.now(timezone.utc).isoformat()
         stages = dict(manifest.get("stages") or {})
+        prior_ingest_stage = dict(((prior_manifest or {}).get("stages") or {}).get("ingest") or {})
+        prev_resume_count = int(prior_ingest_stage.get("resume_count") or 0)
+        resume_count = prev_resume_count + (1 if active_policy.resume_ingest else 0)
+        was_resumed = bool(active_policy.resume_ingest or prior_ingest_stage.get("resumed"))
         if not skip_ingest:
-            stages["ingest"] = {
+            ingest_note = (
+                "Resumed static ingest replayed all sessions in order; timings include server idempotent skips and do not reflect fresh cold-start ingestion speed."
+                if was_resumed
+                else "Local manifest records client-observed ingest completion; remote Memory Server state cannot be verified directly."
+            )
+            ingest_entry: dict[str, Any] = {
                 "status": "completed" if final_status == "completed" else final_status,
                 "completed_at": finished_at,
                 "completed_conversations": completed_conversations,
                 "failed_conversations": failed_conversations,
                 "dataset_sha256": dataset_sha256,
                 "question_set_sha256": question_set_sha256,
-                "note": "Local manifest records client-observed ingest completion; remote Memory Server state cannot be verified directly.",
+                "note": ingest_note,
             }
+            if was_resumed:
+                ingest_entry["resumed"] = True
+                ingest_entry["resume_count"] = resume_count
+            stages["ingest"] = ingest_entry
         if not skip_retrieval:
             stage_key = "query" if skip_ingest else "answer"
             stages[stage_key] = {
@@ -745,6 +922,17 @@ def run_predictions(
         context_tokens=question_context_tokens,
     )
 
+    summary_meta: dict[str, Any] = {}
+    if active_policy.resume_ingest or bool(
+        (((prior_manifest or {}).get("stages") or {}).get("ingest") or {}).get("resumed")
+    ):
+        prior_ingest = dict(((prior_manifest or {}).get("stages") or {}).get("ingest") or {})
+        summary_meta = {
+            "resumed": True,
+            "resume_count": int(prior_ingest.get("resume_count") or 0) + (1 if active_policy.resume_ingest else 0),
+            "ingest_latency_note": "Includes idempotent replay skip responses; do not treat as cold-start ingest throughput.",
+        }
+
     total_questions = sum(len(qs) for qs in selected_questions.values())
     summary = PredictionRunSummary(
         run_id=run_context.run_id,
@@ -757,6 +945,7 @@ def run_predictions(
         private_label_path=str(paths.evaluator_private_labels_path),
         summary_path=str(paths.summary_path),
         efficiency_metrics=efficiency_metrics,
+        metadata=summary_meta,
         failed_conversations=failed_conversations,
     )
     atomic_write_json(paths.summary_path, summary.to_dict())
@@ -816,6 +1005,7 @@ def _build_manifest(
         "started_at": (prior_manifest or {}).get("started_at") or run_context.started_at,
         "max_workers": policy.max_workers,
         "dataset_was_truncated": policy.dataset_was_truncated,
+        "isolation_prefix": policy.isolation_prefix,
         "is_smoke": is_smoke,
         "is_mock": is_mock,
         "expected_conversations": expected_conversations,

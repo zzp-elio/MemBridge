@@ -202,7 +202,7 @@ uv run membridge run \
 - 若使用多进程服务，需保证各进程访问一致的记忆存储。具体 Web 框架、存储和连接池由接入方选择。
 - 分阶段执行时，接入方负责保留已写入的记忆状态。
 
-参考实现：[examples/memory_server.py](examples/memory_server.py)。详细时序见 [技术指南](docs/guide/pipeline-and-concurrency.md)。
+参考实现：[examples/memory_server.py](examples/memory_server.py)（最小内存回显协议参考）与 [integrations/mem0/app.py](integrations/mem0/app.py)（Mem0 OSS 2.0.4 黑盒 HTTP Wrapper 参考）。详细时序见 [技术指南](docs/guide/pipeline-and-concurrency.md)。
 
 ## 下载评测数据
 
@@ -280,7 +280,8 @@ uv run membridge run \
 - **适用范围**：仅限静态基准（`locomo`、`longmemeval`、`beam`、`membench`）。
 - **流式例外 (`halumem`)**：`halumem` 必须按 `after_session_id` 严格交错 `ingest -> retrieve`，**`ingest` 与 `query` 会在启动前直接报错拒绝**；请直接使用 `membridge run -b halumem ...`。
 - **复用条件**：使用相同的 Run ID 和数据集，确保写入已完成且记忆服务保留对应数据。MemBridge 检查本地实验记录，服务端状态由接入方负责。
-- **声明继承与 URL 变更告警**：若 `query` 省略 `--server-method` / `--server-version`，自动继承 `ingest` 记录的服务声明；若显式传入与 `ingest` 不一致的值直接报错；若 `--server-url` 与 `ingest` 时不同，客户端会向 `stderr` 打印告警提示但不强行阻断。
+- **未完成写入显式恢复 (`ingest --resume`)**：仅适用于**未完成**的静态独立 `ingest`（已完成 `ingest`、已有 `query`/`answer`/`eval` 阶段、非 `ingest` 来源运行以及流式 `halumem` 均被拒绝）。需显式传入原 `--run-id` 且确保服务端已按 `(isolation_key, session_id)` 实现持久成功幂等、并完整保留先前的记忆与成功记录；框架会从头按原时序重发全部 Session（含已完成的 Conversation），由服务端跳过已处理批次。注意：服务端内部记忆写入与成功登记表之间通常非跨存储原子事务，失败批次不保证无部分写入副作用；若无法确认可安全重放，请更换新 `--run-id` 或先重置服务端状态。恢复阶段的耗时统计包含服务端去重返回耗时，不应直接视作冷启动全新写入性能。
+- **声明继承与 URL 变更告警**：若 `query` 或 `ingest --resume` 省略 `--server-method` / `--server-version`，自动继承原 `ingest` 记录的服务声明；若显式传入与原值不一致的声明直接报错；若 `--server-url` 发生变化，客户端向 `stderr` 打印告警提示，由用户确认远端持久化状态一致。
 
 ```bash
 # 阶段 1：仅向 Memory Server 写入静态会话历史（0 次 Answer/Judge LLM 调用）
@@ -288,6 +289,14 @@ uv run membridge ingest \
   -b beam \
   -u http://127.0.0.1:8002 \
   --server-method my-mem --server-version v1.0 \
+  -w 4 \
+  --run-id mymem_beam_staged
+
+# 若阶段 1 中途失败且确认服务端已启用持久 (isolation_key, session_id) 幂等，可显式从头重发恢复：
+uv run membridge ingest \
+  --resume \
+  -b beam \
+  -u http://127.0.0.1:8002 \
   -w 4 \
   --run-id mymem_beam_staged
 
@@ -370,7 +379,7 @@ uv run membridge run \
 
 ## 实验产物
 
-每次运行的全部产物固定写入独立的 `outputs/<run_id>/` 目录。为防误覆盖已有实验结果，`run` 与 `ingest` 遇到已占用非空目录会**直接拒绝写入**（仅 `query` 显式复用已有 `ingest` 目录）：
+每次运行的全部产物固定写入独立的 `outputs/<run_id>/` 目录。为防误覆盖已有实验结果，`run` 与新建 `ingest` 遇到已占用非空目录会**直接拒绝写入**（仅 `query` 与显式 `ingest --resume` 复用并核验已有 `ingest` 目录）：
 
 ```text
 outputs/<run_id>/
@@ -411,11 +420,12 @@ outputs/<run_id>/
 | `--benchmark` | `-b` | `locomo` | `locomo`, `longmemeval`, `halumem`, `beam`, `membench`, `all` (`run`) | 目标评测基准或 `all`（五基准融合套件）。 |
 | `--variant` | `-V` | profile 默认值 | `locomo10`, `s_cleaned`, `100k`, `0_10k`, `medium` | 单基准数据变体（禁止与 `-b all` 混用）。 |
 | `--smoke` | - | `False` | 标志位 | 运行随代码打包的 5 基准 12 题固定原始冒烟数据，结果标记 `formal_eligible=false`。 |
-| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | 被测 Memory Server 的 HTTP 根地址（`query` 若变更向 `stderr` 发告警）。 |
-| `--server-method` | - | `None`（`run`/`ingest` 记 `undeclared`；`query` 继承前值） | 字符串（如 `mem0`） | 调用方声明的记忆系统名称；正式 `aggregate` 拒绝 `undeclared`。 |
-| `--server-version` | - | `None`（`run`/`ingest` 记 `undeclared`；`query` 继承前值） | 字符串（如 `v1.2`） | 调用方声明的记忆系统版本/配置标识；正式 `aggregate` 拒绝 `undeclared`。 |
+| `--server-url` | `-u` | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` | 被测 Memory Server 的 HTTP 根地址（`query` / `ingest --resume` 若变更向 `stderr` 发告警）。 |
+| `--server-method` | - | `None`（`run`/`ingest` 记 `undeclared`；`query`/`ingest --resume` 继承） | 字符串（如 `mem0`） | 调用方声明的记忆系统名称；正式 `aggregate` 拒绝 `undeclared`。 |
+| `--server-version` | - | `None`（`run`/`ingest` 记 `undeclared`；`query`/`ingest --resume` 继承） | 字符串（如 `v1.2`） | 调用方声明的记忆系统版本/配置标识；正式 `aggregate` 拒绝 `undeclared`。 |
 | `--max-workers` | `-w` | `1` | 整数（如 `4`, `10`） | 会话级并发 Worker 数；完成一个 Conversation 立刻落盘并在结尾确定性排序。 |
-| `--run-id` | - | 自动生成唯一 ID | 字符串（如 `exp_locomo_01`） | 实验 ID（产物位于 `outputs/{run_id}/`）。已有目录拒写；`query` 必填。 |
+| `--run-id` | - | 自动生成唯一 ID | 字符串（如 `exp_locomo_01`） | 实验 ID（产物位于 `outputs/{run_id}/`）。已有目录拒写；`query` 与 `ingest --resume` 必填。 |
+| `--resume` | - | `False` | 标志位（仅限 `ingest`） | 按原实验身份从头重发未完成静态 `ingest` 的全部 Session（流式 `halumem` 禁用）。 |
 | `--timeout-seconds` | - | `1800` | 正浮点数 | `/ingest` 与 `/retrieve` HTTP 读超时秒数。 |
 | `--print-config` | - | `False` | 标志位 | 打印密钥脱敏后的有效配置 JSON 快照并退出。 |
 | `--project-root` | - | `.` | 路径字符串 | 项目根目录路径。 |

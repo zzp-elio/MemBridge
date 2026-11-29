@@ -281,13 +281,13 @@ configs/
 |---|---|---|---|---|
 | `run -b locomo` | 是 | 是 | 是 | 单 Benchmark 完整流程 |
 | `run -b all` | 是 | 是 | 是 | 执行 suite，生成融合报告 |
-| `ingest -b locomo --run-id X` | 是 | 否 | 否 | 静态数据写入 |
+| `ingest -b locomo --run-id X [--resume]` | 是 | 否 | 否 | 静态数据写入（未完成时支持显式 `--resume` 从头重发） |
 | `query -b locomo --run-id X` | 是 | 是 | 否 | 核验并复用已写入空间 |
 | `answer --run-dir outputs/X` | 否 | 是 | 否 | 用已保存的 formatted_memory 重答 |
 | `eval --run-dir outputs/X` | 否 | 否 | 视指标 | 复用已生成答案重评 |
 | `aggregate --runs outputs/X outputs/Y ...` | 否 | 否 | 否 | 读取并验证已有逐题分数 |
 
-流式 Benchmark 不支持独立 ingest/query；其离线 answer/eval 仍然有效。静态 query 之前检查 ingest 已完成、数据与空间一致，不将本地 manifest 当成远程状态存在的绝对证明。复用上游产物时保留其来源与配置，失败不静默降级为另一条执行路径。
+流式 Benchmark 不支持独立 ingest/query 及恢复；其离线 answer/eval 仍然有效。静态 query 之前检查 ingest 已完成、数据与空间一致；静态 `ingest --resume` 仅针对未完成独立 `ingest` 核对原 Run ID、数据指纹与服务声明后从头按序重发全部 Session（依赖服务端 `(isolation_key, session_id)` 幂等），不将本地 manifest 当成远程状态存在的绝对证明，且恢复延迟包含去重响应，不视为全新写入吞吐。复用上游产物时保留其来源与配置，失败不静默降级为另一条执行路径。
 
 ## 9. 测试架构
 

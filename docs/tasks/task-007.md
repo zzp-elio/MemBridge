@@ -1,7 +1,7 @@
 ---
 id: task-007
 title: Mem0 独立 Docker 部署与接入文档
-status: todo
+status: done
 depends_on: [task-006]
 created: 2026-11-29
 ---
@@ -39,10 +39,10 @@ created: 2026-11-29
 
 ## 验收标准
 
-- [ ] `integrations/mem0/docker-compose.yml` 可脱离根仓库虚拟环境独立启动 `mem0` + `qdrant`，Qdrant 标签、Mem0 版本、密钥 env 与持久化路径明确。
-- [ ] `integrations/mem0/README.md` 与配置模板经人工核对无明文密钥或虚构结论，包含启动、健康检查、重置与停止命令。
-- [ ] 在不产生真实付费 API 调用的前提下完成 Docker 镜像构建与容器就绪验证（记录实际命令输出及任何环境限制）。
-- [ ] 全量离线 `uv run pytest -v`、`uv run python scripts/check_tasks.py` 与 `git diff --check` 通过。
+- [x] `integrations/mem0/docker-compose.yml` 可脱离根仓库虚拟环境独立启动 `mem0` + `qdrant`，Qdrant 标签、Mem0 版本、密钥 env 与持久化路径明确。
+- [x] `integrations/mem0/README.md` 与配置模板经人工核对无明文密钥或虚构结论，包含启动、健康检查、重置与停止命令。
+- [x] 在不产生真实付费 API 调用的前提下完成 Docker 镜像构建与容器就绪验证（记录实际命令输出及任何环境限制）。
+- [x] 全量离线 `uv run pytest -v`、`uv run python scripts/check_tasks.py` 与 `git diff --check` 通过。
 
 ## 不要做的事
 
@@ -51,3 +51,7 @@ created: 2026-11-29
 ## 备注
 
 - 本卡已获用户实施授权，当前为 `todo`，依赖 `task-006` 完成后认领；遵循 [决定 003](../decisions/003-mem0-and-ingest-replay.md)。
+- 实施核实记录（2026-11-29）：
+  - 提供独立容器配置：[Dockerfile](../../integrations/mem0/Dockerfile)（`python:3.12-slim`、`mem0ai[nlp]==2.0.4`、预装 `en_core_web_sm`、`MEM0_TELEMETRY=false`、`uvicorn app:app --workers 1`）、[docker-compose.yml](../../integrations/mem0/docker-compose.yml)（固定 `qdrant/qdrant:v1.15.3`、绑定 `127.0.0.1:8002`/`6333`、持久化卷 `qdrant_data` 与 `mem0_data`、健康检查）、[.env.example](../../integrations/mem0/.env.example) 与 [integrations/mem0/README.md](../../integrations/mem0/README.md)。
+  - 在零外部付费 API 条件下完成实际构建与容器就绪验证：`docker compose build` 成功构建 `mem0-mem0`；注入占位密钥与不可达本地回环端点 `OPENAI_BASE_URL=http://127.0.0.1:9/v1` 启动 `docker compose up -d --wait`，`qdrant`（`8.4s`）与 `mem0`（`12.4s`）均变为 `healthy`；实测 `GET /health` 返回 `200`（`status=ready`），Qdrant `/collections` 已创建 `membridge_mem0` 与 `membridge_mem0_entities`，非法含空格 `isolation_key` 请求 `POST /ingest` 返回 `400`，容器内校验 `MEM0_TELEMETRY=false`、`en_core_web_sm` 离线加载正常且 `/app/data` 生成 `history.db` 与 `ingest_state.db`；验证后已执行 `docker compose down -v` 清理测试容器与卷。
+  - **未验证边界**：未发起真实 LLM / Embedding API 的记忆抽取、写入或检索调用；`task-008` 真实端到端 5 基准冒烟须待独立审查与用户另行授权。

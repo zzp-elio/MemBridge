@@ -1,7 +1,7 @@
 ---
 id: task-006
 title: Mem0 OSS HTTP Wrapper 与离线契约测试
-status: todo
+status: done
 depends_on: [task-005]
 created: 2026-11-29
 ---
@@ -28,18 +28,19 @@ created: 2026-11-29
 
 ## 要创建或修改的文件
 
-- `integrations/mem0/`（Wrapper、独立依赖与必要测试）、`.gitignore`
-- 现有 CLI / prediction runner / manifest 相关最小改动；相应离线回归测试
-- `README.md`、`README_zh.md`、`docs/architecture.md`、相关技术指南、`docs/testing.md`
+- `integrations/__init__.py`、`integrations/mem0/`（`__init__.py`、`service.py`、`app.py`、`requirements.txt`、`test_app.py`）、`.gitignore`
+- `src/memory_benchmark/runners/prediction.py`、`src/memory_benchmark/__main__.py`
+- `tests/test_mem0_integration_wrapper.py`、`tests/test_reporting_and_aggregate.py`
+- `README.md`、`README_zh.md`、`docs/architecture.md`、`docs/guide/experiments-and-reporting.md`、`docs/testing.md`
 - `STATE.md`、本卡
 
 ## 验收标准
 
-- [ ] Mem0 Wrapper 实现标准 ingest/retrieve，完整 Session 一次 add，speaker 与有效时间正确转换，检索不混淆创建时间；SDK 抛错明确返回，合法空结果正常。
-- [ ] SQLite 成功记录重启可复用，重复 Session 返回 already processed，不重复调用 SDK；隔离空间无串扰，失败不登记成功。
-- [ ] 显式静态 ingest --resume 按原身份重发全部 Session，成功批次由服务端跳过；恢复成功可继续 query；不兼容输入及流式恢复明确拒绝，未恢复成功不能 query。
-- [ ] 离线测试覆盖以上行为，现有五基准 smoke 与全部测试通过；任务一致性及 git diff --check 通过。
-- [ ] 公开文档描述真实使用方法和恢复边界；无未验证的付费实验声明。
+- [x] Mem0 Wrapper 实现标准 ingest/retrieve，完整 Session 一次 add，speaker 与有效时间正确转换，检索不混淆创建时间；SDK 抛错明确返回，合法空结果正常。
+- [x] SQLite 成功记录重启可复用，重复 Session 返回 already processed，不重复调用 SDK；隔离空间无串扰，失败不登记成功。
+- [x] 显式静态 ingest --resume 按原身份重发全部 Session，成功批次由服务端跳过；恢复成功可继续 query；不兼容输入及流式恢复明确拒绝，未恢复成功不能 query。
+- [x] 离线测试覆盖以上行为，现有五基准 smoke 与全部测试通过；任务一致性及 git diff --check 通过。
+- [x] 公开文档描述真实使用方法和恢复边界；无未验证的付费实验声明。
 
 ## 不要做的事
 
@@ -48,3 +49,7 @@ created: 2026-11-29
 ## 备注
 
 - 2026-11-29：用户已批准决定 003 及本卡实施；仍为 todo，执行者认领时同步 STATE 为 doing。task-007 完成前不执行真实冒烟。
+- 实施核实记录（2026-11-29）：
+  - 在 `integrations/mem0/` 实现薄 HTTP Wrapper（纯 Python `service.py` + FastAPI 入口 `app.py` + `integrations/__init__.py` 包结构与 `.gitignore` 白名单），核实 PyPI `mem0ai==2.0.4` 的 `Memory.add(messages, *, user_id, infer)`、`Memory.search(query, *, top_k, filters, threshold)` 签名及 `MemoryConfig` Schema 与本地 `third_party/methods/mem0-main/` 一致；根 `pyproject.toml` 未引入任何 Mem0/FastAPI/Qdrant 运行依赖。
+  - 在 `runners/prediction.py` 与 `__main__.py` 实现显式静态 `membridge ingest --resume`（同时修正 `ingest --smoke` 的 `run_mode` 写入为 `"ingest"`，抽出 `_verify_prior_ingest_identity` 共用校验并在恢复流禁用流式、已完成、非 `ingest`、下游阶段已存在及声明/指纹冲突输入）。
+  - 离线验证通过：`uv run pytest -v`（70 passed、0 failed、0 skipped）、隔离环境 FastAPI 入口契约测试 `uv run --isolated --no-project --with-requirements integrations/mem0/requirements.txt --with pytest python -m pytest -v integrations/mem0/test_app.py`（1 passed、0 warnings）、`uv run python scripts/check_tasks.py` 与 `git diff --check`。真实 Docker 运行与真实付费 API 留待后续卡片验证。

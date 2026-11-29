@@ -790,3 +790,203 @@ def test_native_reports_exclude_six_capabilities_and_surface_official_metrics(tm
     assert beam_err_native["formal_eligible"] is False
     assert beam_err_native["question_counts"]["event_ordering_error_count"] == 1
     assert beam_err_native["scores"]["event_ordering_metrics"]["error_count"] == 1
+
+
+def test_static_ingest_resume_guards_and_cli_rejection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验证静态 ingest --resume 对流式、已完成、非 ingest、下游已存在与指纹/声明冲突的拒绝语义。"""
+    ds = Dataset(
+        dataset_name="membench",
+        conversations=[
+            Conversation(
+                conversation_id="c1",
+                sessions=[Session(session_id="s1", session_time="2025-01-01", turns=[Turn("t1", "Alice", "first")])],
+                questions=[Question(question_id="q1", conversation_id="c1", text="q1?", options={"A": "yes", "B": "no"})],
+                gold_answers={"q1": GoldAnswerInfo("q1", "A")},
+            ),
+            Conversation(
+                conversation_id="c2",
+                sessions=[Session(session_id="s2", session_time="2025-01-02", turns=[Turn("t2", "Bob", "fail_here")])],
+                questions=[Question(question_id="q2", conversation_id="c2", text="q2?", options={"A": "yes", "B": "no"})],
+                gold_answers={"q2": GoldAnswerInfo("q2", "A")},
+            ),
+        ],
+    )
+    changed_ds = Dataset(
+        dataset_name="membench",
+        conversations=[
+            ds.conversations[0],
+            Conversation(
+                conversation_id="c2",
+                sessions=[Session(session_id="s2", session_time="2025-01-02", turns=[Turn("t2", "Bob", "mutated text")])],
+                questions=ds.conversations[1].questions,
+                gold_answers=ds.conversations[1].gold_answers,
+            ),
+        ],
+    )
+
+    state = {"fail": True, "ingested": [], "seen": set()}
+
+    class _ReplayProvider(MemoryProvider):
+        method_name = "http"
+
+        def ingest(self, request):
+            if state["fail"] and request.session_id == "s2":
+                return Result.fail(500, "simulated s2 ingest error")
+            key = (request.isolation_key, request.session_id)
+            if key in state["seen"]:
+                return Result.ok(message="already processed", latency_ms=0.5)
+            state["seen"].add(key)
+            state["ingested"].append(key)
+            return Result.ok(latency_ms=2.0)
+
+        def retrieve(self, request):
+            return Result.ok(RetrievePayload(formatted_memory="ctx"), latency_ms=1.0)
+
+    provider = _ReplayProvider()
+    partial_ctx = RunContext.create("partial-ingest", "membench", "http", "none", tmp_path / "outputs")
+    partial_summary = run_predictions(
+        ds,
+        provider,
+        partial_ctx,
+        policy=PredictionRunPolicy(skip_retrieval=True),
+        manifest_extra={"server_url": "http://127.0.0.1:8002"},
+        memory_server_meta={"declared_method": "mem0", "declared_version": "2.0.4-oss"},
+    )
+    assert partial_summary.completed_conversations == 1
+    assert partial_summary.failed_conversations == 1
+    assert state["ingested"] == [("partial-ingest_c1", "s1")]
+
+    # 未恢复完成前 query 必须拒绝
+    with pytest.raises(ConfigurationError, match="prior ingest stage status is 'completed_with_failures'"):
+        run_predictions(
+            ds,
+            provider,
+            partial_ctx,
+            policy=PredictionRunPolicy(skip_ingest=True),
+            answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A")),
+        )
+
+    # 指纹变更或 --server-method 冲突必须拒绝 resume
+    with pytest.raises(ConfigurationError, match="session/turn contents or timestamps differ"):
+        run_predictions(
+            changed_ds,
+            provider,
+            partial_ctx,
+            policy=PredictionRunPolicy(skip_retrieval=True, resume_ingest=True),
+        )
+    with pytest.raises(ConfigurationError, match="server-method conflict"):
+        run_predictions(
+            ds,
+            provider,
+            partial_ctx,
+            policy=PredictionRunPolicy(skip_retrieval=True, resume_ingest=True),
+            memory_server_meta={"declared_method": "other-mem"},
+        )
+
+    # 策略互斥：resume_ingest 不能与 skip_ingest 或 skip_retrieval=False 混用
+    with pytest.raises(ConfigurationError, match="resume_ingest"):
+        PredictionRunPolicy(skip_ingest=True, skip_retrieval=True, resume_ingest=True)
+    with pytest.raises(ConfigurationError, match="resume_ingest"):
+        PredictionRunPolicy(skip_ingest=False, skip_retrieval=False, resume_ingest=True)
+
+    # CLI 拒绝缺少 --run-id、不存在目录、HaluMem 与非 ingest 子命令使用 --resume
+    assert cli_main(["ingest", "--resume", "-b", "locomo", "--smoke", "--project-root", str(tmp_path)]) == 2
+    assert cli_main(["ingest", "--resume", "-b", "locomo", "--smoke", "--run-id", "missing_dir", "--project-root", str(tmp_path)]) == 2
+    assert not (tmp_path / "outputs" / "missing_dir").exists()
+    assert cli_main(["ingest", "--resume", "-b", "halumem", "--smoke", "--run-id", "partial-ingest", "--project-root", str(tmp_path)]) == 2
+    with pytest.raises(SystemExit):
+        cli_main(["query", "--resume", "-b", "locomo", "--smoke", "--run-id", "partial-ingest"])
+    with pytest.raises(SystemExit):
+        cli_main(["run", "--resume", "-b", "locomo", "--smoke"])
+
+    # 正常恢复（按原顺重发所有会话；服务端去重已成功 s1，仅补入 s2）
+    state["fail"] = False
+    resumed_summary = run_predictions(
+        ds,
+        provider,
+        partial_ctx,
+        policy=PredictionRunPolicy(skip_retrieval=True, resume_ingest=True),
+    )
+    assert resumed_summary.completed_conversations == 2
+    assert resumed_summary.failed_conversations == 0
+    assert resumed_summary.metadata["resumed"] is True
+    assert state["ingested"] == [("partial-ingest_c1", "s1"), ("partial-ingest_c2", "s2")]
+
+    # 已完成的 ingest 与已进入 query 阶段的目录均禁止再 resume
+    with pytest.raises(ConfigurationError, match="already completed ingest"):
+        run_predictions(
+            ds,
+            provider,
+            partial_ctx,
+            policy=PredictionRunPolicy(skip_retrieval=True, resume_ingest=True),
+        )
+
+    query_summary = run_predictions(
+        ds,
+        provider,
+        partial_ctx,
+        policy=PredictionRunPolicy(skip_ingest=True),
+        answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A")),
+    )
+    assert query_summary.completed_questions == 2
+    with pytest.raises(ConfigurationError, match="only supports incomplete 'ingest' runs"):
+        run_predictions(
+            ds,
+            provider,
+            partial_ctx,
+            policy=PredictionRunPolicy(skip_retrieval=True, resume_ingest=True),
+        )
+
+    # 非 ingest 来源（run）同样不能通过 --resume 恢复
+    full_run_ctx = RunContext.create("full-run-not-ingest", "membench", "http", "fake", tmp_path / "outputs")
+    run_predictions(
+        ds,
+        provider,
+        full_run_ctx,
+        answer_reader=FrameworkAnswerReader(client=FakeAnswerLLMClient("A")),
+    )
+    with pytest.raises(ConfigurationError, match="only supports incomplete 'ingest' runs"):
+        run_predictions(
+            ds,
+            provider,
+            full_run_ctx,
+            policy=PredictionRunPolicy(skip_retrieval=True, resume_ingest=True),
+        )
+
+    # CLI URL 变更告警检查（复用 smoke fixture 部分失败目录验证 stderr 告警）
+    fail_ctx = RunContext.create("url-warn-ingest", "locomo", "http", "none", tmp_path / "outputs")
+    smoke_ds = Dataset(
+        dataset_name="locomo",
+        conversations=[
+            Conversation(
+                conversation_id="c1",
+                sessions=[Session(session_id="s1", turns=[Turn("t1", "Alice", "hi")])],
+                questions=[Question(question_id="q1", conversation_id="c1", text="hi?")],
+                gold_answers={"q1": GoldAnswerInfo("q1", "hi")},
+            )
+        ],
+    )
+    manifest_only = ExperimentPaths.create(fail_ctx.run_dir)
+    atomic_write_json(
+        manifest_only.manifest_path,
+        {
+            "run_id": "url-warn-ingest",
+            "run_mode": "ingest",
+            "status": "failed",
+            "benchmark_name": "locomo",
+            "benchmark_variant": "locomo10",
+            "streaming": False,
+            "is_smoke": True,
+            "dataset_was_truncated": False,
+            "server_url": "http://127.0.0.1:8001",
+            "memory_server": {"provider_method": "http", "declared_method": "mem0", "declared_version": "2.0.4-oss"},
+            "stages": {"ingest": {"status": "failed"}},
+        },
+    )
+    del smoke_ds
+    capsys.readouterr()
+    cli_main(["ingest", "--resume", "-b", "locomo", "--smoke", "-u", "http://127.0.0.1:8999", "--run-id", "url-warn-ingest", "--project-root", str(tmp_path)])
+    assert "differs from prior ingest server_url" in capsys.readouterr().err

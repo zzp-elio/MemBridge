@@ -287,6 +287,12 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_data_args(p_ingest, allow_all=False)
     _add_common_conn_args(p_ingest)
     _add_common_exec_args(p_ingest)
+    p_ingest.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Explicitly replay all sessions from start for an incomplete static ingest run (requires --run-id and server-side idempotency).",
+    )
 
     p_query = subparsers.add_parser("query", help="Stage 2 only: Retrieve memories and generate answers (static benchmarks only).")
     _add_common_data_args(p_query, allow_all=False)
@@ -528,9 +534,11 @@ def _execute_single_benchmark(
             f"'{args.subcommand}'. Use 'membridge run -b {benchmark_name}' or offline 'answer'/'eval'."
         )
 
-    if args.subcommand == "query" and not args.run_id:
+    is_ingest_resume = args.subcommand == "ingest" and bool(getattr(args, "resume", False))
+    if (args.subcommand == "query" or is_ingest_resume) and not args.run_id:
+        action_label = "ingest --resume" if is_ingest_resume else "query"
         raise ConfigurationError(
-            "query requires --run-id from the ingest run, so retrieval hits the same isolation key"
+            f"{action_label} requires --run-id from the ingest run, so retrieval/replay hits the same isolation key"
         )
 
     max_convs = getattr(args, "max_conversations", None)
@@ -557,20 +565,29 @@ def _execute_single_benchmark(
 
     default_run_label = f"smoke_{benchmark_name}" if smoke_enabled else benchmark_name
     run_id = _validate_run_id(run_id_override or generate_run_id(default_run_label, args.method))
+    reuses_existing_dir = args.subcommand == "query" or is_ingest_resume
     _prepare_run_directory(
         Path(app_cfg.outputs_root),
         run_id,
-        allow_existing=args.subcommand == "query",
+        allow_existing=reuses_existing_dir,
     )
+    if reuses_existing_dir:
+        existing_manifest = Path(app_cfg.outputs_root) / run_id / "manifest.json"
+        if not existing_manifest.is_file():
+            action_label = "ingest --resume" if is_ingest_resume else "query"
+            raise ConfigurationError(
+                f"{action_label} cannot use '{Path(app_cfg.outputs_root) / run_id}': prior ingest manifest.json not found."
+            )
     run_ctx = RunContext.create(
         run_id=run_id,
         benchmark_name=benchmark_name,
         method_name=args.method,
         model_name=reader.client.model_name if reader else "none",
         output_root=app_cfg.outputs_root,
+        ensure_directories=not reuses_existing_dir,
     )
     manifest_file = run_ctx.run_dir / "manifest.json"
-    if args.subcommand == "query" and manifest_file.is_file():
+    if reuses_existing_dir and manifest_file.is_file():
         try:
             prior_manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
@@ -578,8 +595,9 @@ def _execute_single_benchmark(
         prior_url = str(prior_manifest_data.get("server_url") or "").strip()
         current_url = str(getattr(args, "server_url", "") or "").strip()
         if prior_url and current_url and prior_url.rstrip("/") != current_url.rstrip("/"):
+            action_label = "ingest --resume" if is_ingest_resume else "query"
             print(
-                f"Warning: query --server-url '{current_url}' differs from prior ingest server_url "
+                f"Warning: {action_label} --server-url '{current_url}' differs from prior ingest server_url "
                 f"'{prior_url}'. Ensure this endpoint still points to the same persisted Memory Server state.",
                 file=sys.stderr,
             )
@@ -591,6 +609,7 @@ def _execute_single_benchmark(
         max_workers=max(1, args.max_workers),
         skip_ingest=is_query_only,
         skip_retrieval=is_ingest_only,
+        resume_ingest=is_ingest_resume,
         dataset_was_truncated=dataset_was_truncated,
     )
     benchmark_variant = getattr(adapter, "variant", None) or prof.default_variant or "default"
@@ -629,6 +648,8 @@ def _execute_single_benchmark(
                 "dataset_name": pred_summary.dataset_name,
                 "total_conversations": pred_summary.total_conversations,
                 "completed_conversations": pred_summary.completed_conversations,
+                "failed_conversations": pred_summary.failed_conversations,
+                "resumed": bool(pred_summary.metadata.get("resumed", False)),
                 "efficiency_metrics": pred_summary.efficiency_metrics,
             }
         }
