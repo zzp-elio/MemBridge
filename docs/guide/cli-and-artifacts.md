@@ -175,3 +175,55 @@ outputs/<run_id>/
 | `--diagnostic` | `aggregate` | `False` | 允许对非正式结果（smoke/mock/残缺/阶段异常）输出标明 `provisional=true` 的诊断融合报告 |
 | `--output` | `aggregate` | `None` | 可选，融合报告 JSON 输出路径 |
 | `-c`, `-q`, `--max-sessions`, `--max-turns` *(隐藏调试参数)* | `run`, `ingest`, `query` | `None` | 按对话/题数/Session 数/轮次截断本地子集用于排查调试；产物标记 `dataset_was_truncated=true` 且不可进入正式融合 |
+
+## 5. 常用命令示例 / Workflow examples
+
+以下命令均从仓库根目录运行，已配置模型及 Memory Server；真实评测会产生模型 API 调用。请使用与所选基准对应的数据文件。
+
+### 静态分阶段评测 / Staged static evaluation
+
+```bash
+uv run membridge ingest -b beam -u http://127.0.0.1:8002 \
+  --server-method my-mem --server-version v1 -w 4 --run-id mymem_beam_01
+
+# Optional: replay ONLY an incomplete static ingest, with the original data,
+# run ID and persistent server state; the server must support safe idempotent replay.
+uv run membridge ingest --resume -b beam -u http://127.0.0.1:8002 \
+  -w 4 --run-id mymem_beam_01
+
+# After ingest has completed successfully:
+uv run membridge query -b beam -u http://127.0.0.1:8002 \
+  -w 4 --run-id mymem_beam_01
+uv run membridge eval --run-dir outputs/mymem_beam_01 -w 4
+```
+
+恢复不是跨存储事务；不确定失败批次可安全重放时使用新的 Run ID，或由接入方先恢复干净状态。HaluMem 不支持拆分 ingest/query 和 resume。See [experiment reuse](experiments-and-reporting.md) and [Mem0 persistence notes](../../integrations/mem0/README.md).
+
+### 离线重答、重评与融合 / Offline answer, eval and aggregation
+
+```bash
+# Re-answer from saved memory, then score the new predictions.
+uv run membridge answer --run-dir outputs/mymem_beam_01 -w 4
+uv run membridge eval --run-dir outputs/mymem_beam_01 --metrics llm_judge -w 4
+
+# Formal fusion: replace these paths with five existing, complete,
+# compatible runs of the fixed suite.
+uv run membridge aggregate \
+  --runs outputs/mymem_locomo outputs/mymem_longmemeval outputs/mymem_beam \
+         outputs/mymem_membench outputs/mymem_halumem \
+  --output outputs/mymem_formal_fusion.json
+```
+
+离线表示不访问 Memory Server，重答或 Judge 仍可能调用模型 API。使用 `--diagnostic` 可查看非正式实验的汇总。
+
+### 小规模零 API 调试 / Small API-free check
+
+先启动本地参考服务，并下载 LoCoMo 数据。Start the local reference server and download LoCoMo first.
+
+```bash
+uv run membridge run -b locomo -c 1 -q 2 \
+  -u http://127.0.0.1:8000 --mock-llm --metrics f1 \
+  --run-id debug_subset_01
+```
+
+仅适用于本地 echo 服务；真实 Memory Server 自身仍可能调用外部接口。This run is diagnostic and excluded from formal fusion.
