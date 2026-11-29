@@ -48,7 +48,7 @@
   <rect x="836" y="130" width="228" height="206" rx="13" fill="#fff" stroke="#9bc8bb" stroke-width="1.5"/>
   <text x="854" y="156" class="label">03 / BLACK BOX</text>
   <text x="854" y="187" class="heading">Memory server</text>
-  <text x="854" y="213" class="small">Mem0 or your own system</text>
+  <text x="854" y="213" class="small">Your memory implementation</text>
   <rect x="854" y="231" width="192" height="30" rx="6" fill="#e6f3ed"/>
   <text x="866" y="251" font-family="monospace" font-size="14" font-weight="700" fill="#147d70">POST /ingest</text>
   <rect x="854" y="269" width="192" height="30" rx="6" fill="#e6f3ed"/>
