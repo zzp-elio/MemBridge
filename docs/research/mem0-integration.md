@@ -26,7 +26,7 @@
 - 一次 `POST /ingest` 发送单个 `Session`（`isolation_key`, `session.{session_id, session_time, turns}`），**不发送基准名、题目或私有 `metadata`**。
 - 一次 `POST /retrieve` 发送 `isolation_key`、`query`、`question_time`，返回 `{"code": 200, "message": "ok", "data": {"formatted_memory": "..."}, "latency_ms": ...}`。
 
-下面逐项说明需要在外部 HTTP Wrapper 中保留或调整的行为边界：
+以下为源码调研及经 [决定 003](../decisions/003-mem0-and-ingest-replay.md) 确认的最小接入方案。
 
 ### 2.1 `parse_messages()` 丢失非标准角色与 assistant 回声抑制陷阱
 - **核实源码**：`mem0/memory/utils.py:61-70` 的 `parse_messages()` 仅拼接 `msg["role"] in {"system", "user", "assistant"}`，若直接将 LoCoMo 具名 `speaker`（如 `"Caroline"`）填入 `role`，该轮消息会被**静默丢弃**。
@@ -38,20 +38,19 @@
 ### 2.2 实体 ID 空白字符校验与隔离空间映射
 - **核实源码**：`mem0/memory/main.py:113-141` `_validate_and_trim_entity_id()` 拒绝空串与**任何内部空白字符**（`any(c.isspace() for c in trimmed)` -> 抛出 `ValueError`）。
 - **设计结论**：`POST /ingest` 与 `POST /retrieve` 将 MemBridge 的 `isolation_key` 映射为 Mem0 `user_id`（不传 `agent_id`/`run_id`，避免触发 Agent 视角 prompt）：
-  - `add`: `memory.add(messages, user_id=isolation_key, metadata=..., infer=True, prompt=...)`；
+  - `add`: `memory.add(messages, user_id=isolation_key, infer=True)`；
   - `search`: `memory.search(query, filters={"user_id": isolation_key}, top_k=..., threshold=...)`；
   - 若入口收到空串或含空白字符的 `isolation_key`，Wrapper 先以 HTTP `400` 明确拒绝（与 `examples/memory_server.py` 风格一致），避免变成模糊 `500`。
 
 ### 2.3 对话时间戳与相对时间锚点
 - **核实源码**：`mem0/memory/main.py:573-584` 的 `Memory.add()` 没有 `session_time`/`turn_time` 字段，且 `main.py:729-736` 调用 `generate_additive_extraction_prompt()` 时**未传入 `timestamp=`**，导致 `prompts.py:1007-1013` 的 `Observation Date` / `Current Date` 默认退化为容器运行当天的 UTC 日期；V3 提取也不读入 `metadata`。
-- **设计结论**：
-  1. 有效时间优先级遵循 MemBridge 契约：`turn.turn_time` 非空优先，否则回退 `session.session_time`，均为空则不加时间头。
-  2. 为每轮构造非空时间上下文时，避免无意义重复：当各轮时间一致且已通过 Session 级时间锚点提供时或当 `turn_time` 独立变化时，统一在正文中保留简洁有效时间（例如 `[{effective_time}] {speaker_or_content}`；若正文中无独立 turn 时间且 session 有时间，同时将 `session_time` 写入 `prompt` 作为相对时间锚点：`Custom Instructions` 说明仅按该 `session_time` 解析 `"yesterday"` / `"last week"`，以及写入记忆 `metadata` 供检索返回时展示时间前缀）。
-  3. 检索格式化输出：将每条返回记忆优先读取 `metadata` 中保存的对话时间或 `created_at` 拼装为可读行（如 `"- [ts] {memory}"` 或 `"- {memory}"`）；检索结果为空列表时合法返回 `formatted_memory=""`。
+- **接入取舍**：每轮有效时间取 turn_time，缺失时取 session_time，非空时间直接作为 content 前缀，例如 `[2023-05-10] Caroline: I went to Beijing yesterday.`。不额外修改提取 Prompt 或依赖时间 metadata；这保留原始时间信息，但不保证 Mem0 正确理解相对日期。检索仅格式化实际记忆正文，不能将 created_at 当作对话时间。空检索结果返回 formatted_memory=""。
+
 
 ### 2.4 `Memory.add()` 静默吞掉 LLM 提取异常
 - **核实源码**：`mem0/memory/main.py:738-748` 在 `infer=True` 时捕获 `self.llm.generate_response(...)` 的所有 `Exception`，仅记录 `logger.error(...)` 后静默返回 `[]`；同样 775-783 捕获 `embed_batch` / `embed` 异常并可能丢弃全部提取结果。
-- **黑盒 Wrapper 对策**：**不修改 `third_party/`**。在 Wrapper 初始化 `Memory` 后，对 `memory.llm.generate_response`（及必要时的向量插入/embedding）包一层轻量异常观察器（使用 `threading.local` 记录最近一次提取调用的异常），一旦在 `ingest` 期间发生底层 LLM/API 异常即使 `Memory.add` 返回了 `[]`，Wrapper 仍立即返回 HTTP `502`/`500` 及标准 `Result` 错误包，确保 MemBridge 运行器、冒烟门禁能准确感知失败，不以静默 `[]` 假装成功写入。
+- **接入取舍**：正常传播 SDK 抛出的异常，不替换内部方法或监控每个子组件。合法空结果不是错误；真实冒烟检查 Mem0 日志中被 SDK 捕获的异常，并如实记录此可观测性限制。
+
 
 ### 2.5 并发安全、幂等持久化与写后可读性
 - **核实源码**：
@@ -60,9 +59,11 @@
   - `mem0/vector_stores/qdrant.py:158-177` 仅在远程 Qdrant Server 模式（非本地文件 `path=`）下支持并发连接与 `payload_index`（本地 `QdrantClient(path=...)` 在多进程/并发下有 RocksDB/SQLite 文件锁冲突）。
 - **设计结论**：
   1. **服务端进程模型**：容器内 Uvicorn 单进程（`--workers 1`），由 FastAPI 同步路由线程池响应 MemBridge 客户端 `-w > 1` 并发；启动 `lifespan` 时预先访问一次 `memory.entity_store` 消除懒加载竞态。
-  2. **持久幂等去重表**：Mem0 SDK 本身不识别 MemBridge 的 `(isolation_key, session_id)`。Wrapper 在独立挂载目录（与 `history.db` 同持久化卷）维护小型 SQLite 表 `ingested_sessions(isolation_key, session_id, created_at)`（仅记录**成功完成**的批次，失败不落盘以允许显式重试），并在 `isolation_key` 维度加锁防止同对话并发重入；重复到达的已成功批次直接返回 `code=200, message="duplicate ingest ignored"`，不重复调用 LLM。
-  3. **写后立即可检索**：`Memory.add()` 为同步写入（Phase 6 完成 Qdrant `upsert` 与 SQLite `history` 后才返回），与 MemBridge 写入确认语义一致。
-  4. **单 Session 批粒度控制**：默认将单个 `POST /ingest` 的 `session.turns` 按可配置块大小（环境变量 `MEM0_INGEST_CHUNK_SIZE`，默认整 Session 或适中上限如 `20` 轮分块顺序 `add()`）写入，既避免超长 Session 撑爆提取 LLM 上下文，又对外部保持单一 Session 请求契约；若某块 LLM 异常即失败返回，不将 `session_id` 写入幂等完成表。
+  2. **持久成功记录**：独立 SQLite 联合主键 (isolation_key, session_id)，仅保存成功完成的批次。同空间简单锁保护查表、add 和登记；成功登记后响应 200，重复批次响应 message="already processed"、data=null，不调用 SDK。SDK 写入与登记非原子，未登记不保证无副作用；不实现事务回滚、失败状态机或自动清理。
+  3. **写后可读**：同步调用 Memory.add() 后登记成功记录。正常处理与 SDK 抛错按现有接口语义返回，内部吞错的限制见上节。
+  4. **Session 粒度**：整个 Session 转换后一次调用 Memory.add(infer=True)，不在 Wrapper 内分块。Mem0 的内部处理属于其自身实现。
+  5. **静态重发恢复**：由用户显式使用 MemBridge ingest --resume，按原 Run ID 和数据身份从头重发，服务端按成功记录去重。仅未完成静态独立 ingest；HaluMem 不支持。记忆和成功记录须保持一致，失败批次不确定能否安全重放时使用新 Run ID 或由服务端恢复干净状态。详见决定 003。
+
 
 ---
 
@@ -73,8 +74,8 @@
 - `mem0ai`、`fastapi`、`uvicorn`、`qdrant-client` **绝不**加入根目录 `pyproject.toml`；MemBridge 评测核心只通过 HTTP 与之交互。
 
 ### 3.2 服务框架与可测试性取舍
-- **生产/Docker 运行**：推荐 `FastAPI` + `uvicorn --workers 1`，对齐上游 `memory-benchmarks/docker/mem0/` 惯例，具备 `lifespan` 预热、`/health` 就绪探测与标准 Threadpool 并发。
-- **离线单元测试**：将所有 Mem0 语义适配逻辑（参数校验、SQLite 幂等状态、角色与时间戳映射、LLM 异常传播、检索格式化、per-`isolation_key` 锁）下沉到纯 Python `service.py`（仅依赖标准库 + 鸭子类型 `Memory` 接口）。这样根目录 `uv run pytest` 无需安装 `mem0ai` 或 `fastapi` 即可全量验证业务契约与与 `MemBridge` CLI 的 HTTP Socket 端到端链路；FastAPI 真实启动与 Qdrant 联调则在独立 Docker 构建/启动验收（`task-007`）验证。
+- **生产/Docker 运行**：推荐 `FastAPI` + `uvicorn --workers 1`，对齐上游 `memory-benchmarks/docker/mem0/` 惯例，按实际需要使用 `lifespan` 预热、`/health` 就绪探测与标准 Threadpool 并发。
+- **离线单元测试**：将所有 Mem0 语义适配逻辑（参数校验、SQLite 成功记录、角色与时间戳映射、SDK 异常传播、检索格式化、per-`isolation_key` 锁）下沉到纯 Python `service.py`（仅依赖标准库 + 鸭子类型 `Memory` 接口）。这样根目录 `uv run pytest` 无需安装 `mem0ai` 或 `fastapi` 即可全量验证业务契约与与 `MemBridge` CLI 的 HTTP Socket 端到端链路；FastAPI 真实启动与 Qdrant 联调则在独立 Docker 构建/启动验收（`task-007`）验证。
 
 ### 3.3 Qdrant、Embedder 与 Telemetry 配置取舍
 - **向量库模式**：采用独立 `qdrant/qdrant` 容器（固定具体稳定 tag，不用飘移的 `:latest`）+ 持久化挂载卷，而非容器内本地文件模式 `QdrantClient(path=...)`；原因：远程 Server 模式支持过滤索引 `payload_index`（`user_id` keyword 索引）且避免本地文件锁争用。
@@ -90,6 +91,6 @@
 ## 4. 尚未验证范围
 
 以下内容属于 `task-006` 至 `task-008` 待实施与待授权验证项，当前均**未运行**：
-1. `integrations/mem0/` 具体代码实现及本地 loopback HTTP 契约测试；
+1. `integrations/mem0/` 代码、静态 ingest --resume 及离线契约/恢复回归测试；
 2. `docker compose build` 与 `Mem0 + Qdrant` 容器真实健康启动；
 3. 真实付费 LLM / Embedding API 驱动下的五基准 12 题端到端 `--smoke` 运行。
