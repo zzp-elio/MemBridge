@@ -57,10 +57,6 @@ uv run membridge run -b all --smoke \
 
 无需下载数据集。冒烟套件覆盖**五个基准、12 道题**，在无重试的全新运行中发送 14 次 Session 写入请求。参考服务只在内存中保存文本；Answer 和 Judge 仍会调用已配置的模型接口，可能产生费用。
 
-![离线冒烟测试的实际终端截图](assets/terminal-progress-smoke.svg)
-
-*上图来自本地 echo 服务与 Stub LLM 的实际离线运行，展示实时进度与流程完成情况，不代表真实模型准确率。真实 Mem0 冒烟记录见下文。*
-
 产物保存在 `outputs/smoke_demo_01__<benchmark>/` 及 `outputs/smoke_demo_01_aggregate.json`。冒烟报告仅用于流程诊断，不作为正式评测分数。新实验应使用新的 Run ID。
 
 > 无外部 API 的验证可执行 `uv run pytest -q`；检查脱敏后的生效配置可执行 `uv run membridge run -b beam --print-config`。从仓库根目录运行，或通过 `--project-root` 指定项目根目录。
@@ -93,23 +89,7 @@ LoCoMo 使用社区语义 Judge 并排除 category 5；HaluMem 仅评测 QA；BE
 
 参见[完整 JSON 协议](docs/guide/cli-and-artifacts.md)与[最小 Python 参考服务](examples/memory_server.py)。
 
-### 使用 Docker 接入 Mem0
-
-仓库提供真实参考实现：**Mem0 OSS 2.0.4 + Qdrant**，包含持久化存储与轻量 HTTP Wrapper。
-
-```bash
-cp integrations/mem0/.env.example integrations/mem0/.env
-# 配置记忆提取模型与 Embedding 模型的 API 参数
-(cd integrations/mem0 && docker compose up -d --build --wait)
-
-uv run membridge run -b all --smoke \
-  -u http://127.0.0.1:8002 \
-  --server-method mem0 --server-version 2.0.4-oss -w 2
-```
-
-根目录 `.env` 仍按快速开始中的方式配置 Answer/Judge。此命令会调用真实 LLM 与 Embedding API。参考接入已使用 `gpt-4o-mini` 和 `text-embedding-3-small` 完成全部 12 道冒烟题，验证的是端到端流程，而非全量评测准确率。
-
-[Mem0 部署、持久化与使用边界](integrations/mem0/README.md) · [真实冒烟记录](docs/research/mem0-integration.md)
+仓库提供[容器化参考接入指南](integrations/mem0/README.md)，可用来了解如何实现一个适配器；任何满足上述协议的记忆系统均可独立接入。
 
 ## 运行实验
 
@@ -167,7 +147,7 @@ outputs/<run_id>/
 | --- | --- |
 | [整体架构](docs/architecture.md) | [HTTP 协议、CLI 与实验产物](docs/guide/cli-and-artifacts.md) |
 | [流水线与并发](docs/guide/pipeline-and-concurrency.md) | [实验复用与报告统计](docs/guide/experiments-and-reporting.md) |
-| [评测协议说明](docs/research/benchmark-protocols.md) | [Mem0 接入指南](integrations/mem0/README.md) |
+| [评测协议说明](docs/research/benchmark-protocols.md) | [参考接入指南](integrations/mem0/README.md) |
 | [技术指南目录](docs/guide/README.md) | [测试与验证范围](docs/testing.md) |
 
 ```bash
@@ -179,6 +159,6 @@ uv run pytest -q
 
 ## 开源许可与致谢
 
-MemBridge 基于 [Apache-2.0](LICENSE) 开源。感谢 LoCoMo、LongMemEval、BEAM、MemBench、HaluMem 及 Mem0 的作者与贡献者，上文基准名称均链接至对应的上游项目。
+MemBridge 基于 [Apache-2.0](LICENSE) 开源。感谢 LoCoMo、LongMemEval、BEAM、MemBench、HaluMem 的作者与贡献者，上文基准名称均链接至对应的上游项目。
 
 外部数据集和上游实现仍遵循各自的许可条款；框架许可不代表数据集的再分发许可。具体范围及 MemBench 数据再分发授权的未核实项见[上游许可说明](docs/research/benchmark-protocols.md)。
