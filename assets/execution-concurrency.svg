@@ -1,91 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" role="img" aria-label="MemBridge Concurrency and Streaming Execution Model">
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="425" viewBox="0 0 1100 425" role="img" aria-labelledby="title desc">
+  <title id="title">MemBridge — execution and concurrency</title>
+  <desc id="desc">Static benchmark conversations run in parallel while each conversation ingests sessions sequentially before retrieving and answering questions. HaluMem interleaves ingestion and question answering at the appropriate session boundaries.</desc>
   <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1 L9 5 L0 9 Z" fill="#8b9e96"/></marker>
     <style>
-      .bg { fill: #f8fafc; }
-      .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 12; }
-      .subpanel-blue { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1.2; rx: 8; }
-      .subpanel-purple { fill: #f5f3ff; stroke: #ddd6fe; stroke-width: 1.2; rx: 8; }
-      .step-in { fill: #dbeafe; stroke: #3b82f6; stroke-width: 1.2; rx: 6; }
-      .step-q { fill: #dcfce7; stroke: #16a34a; stroke-width: 1.2; rx: 6; }
-      .step-out { fill: #fef3c7; stroke: #d97706; stroke-width: 1.2; rx: 6; }
-      .title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
-      .subtitle { font: 500 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
-      .sec-title { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
-      .item-title { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1e293b; }
-      .item-sub { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
-      .mono { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #1e3a8a; }
-      .mono-dark { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0f172a; }
-      .arrow { stroke: #475569; stroke-width: 1.6; fill: none; marker-end: url(#arr); }
+      text{font-family:Arial,Helvetica,sans-serif;fill:#182d2b}
+      .over{font-size:12px;font-weight:700;letter-spacing:2px;fill:#147d70}
+      .title{font-size:28px;font-weight:700}
+      .sub{font-size:15px;fill:#566b69}
+      .head{font-size:18px;font-weight:700}
+      .tag{font-size:14px;font-weight:700;text-anchor:middle}
+      .muted{font-size:14px;fill:#566b69}
+      .line{stroke:#8b9e96;stroke-width:1.7;fill:none;marker-end:url(#arr)}
+      .in{fill:#e7eeea;stroke:#c6d5cc}
+      .qa{fill:#d7eee5;stroke:#9bc8bb}
     </style>
-    <marker id="arr" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
-    </marker>
   </defs>
+  <rect x="1" y="1" width="1098" height="423" rx="22" fill="#f5f7f5" stroke="#dce5df"/>
+  <text x="36" y="34" class="over">02 / EXECUTION MODEL</text>
+  <text x="36" y="69" class="title">Parallel conversations. Ordered sessions.</text>
+  <text x="36" y="94" class="sub">One isolated memory space per conversation; no future sessions exposed to earlier streaming questions.</text>
 
-  <rect class="bg" width="1000" height="420" rx="14" />
-  <text x="26" y="36" class="title">Execution &amp; Concurrency Model</text>
-  <text x="26" y="56" class="subtitle">Conversation-level parallel workers (-w N) with strict chronological ordering inside each isolated memory space</text>
+  <rect x="36" y="116" width="1028" height="152" rx="13" fill="#fff" stroke="#d6e1da"/>
+  <text x="54" y="144" class="head">Static benchmarks</text>
+  <text x="1046" y="144" class="muted" text-anchor="end">LoCoMo · LongMemEval · BEAM · MemBench</text>
+  <text x="54" y="184" font-size="15" font-weight="700">Worker A</text>
+  <text x="54" y="230" font-size="15" font-weight="700">Worker B</text>
+  <text x="150" y="184" class="muted">Conversation 1</text>
+  <text x="150" y="230" class="muted">Conversation 2</text>
+  <g>
+    <rect x="285" y="161" width="132" height="34" rx="7" class="in"/><text x="351" y="183" class="tag">Ingest S1</text>
+    <path d="M417 178 H447" class="line"/>
+    <rect x="452" y="161" width="132" height="34" rx="7" class="in"/><text x="518" y="183" class="tag">Ingest S2</text>
+    <path d="M584 178 H614" class="line"/>
+    <rect x="619" y="161" width="207" height="34" rx="7" class="qa"/><text x="722" y="183" class="tag">Retrieve &amp; answer</text>
+    <path d="M826 178 H856" class="line"/>
+    <rect x="861" y="161" width="179" height="34" rx="7" fill="#173d36"/><text x="950" y="183" class="tag" style="fill:#fff">Save results</text>
+    <rect x="285" y="207" width="132" height="34" rx="7" class="in"/><text x="351" y="229" class="tag">Ingest S1</text>
+    <path d="M417 224 H447" class="line"/>
+    <rect x="452" y="207" width="207" height="34" rx="7" class="qa"/><text x="555" y="229" class="tag">Retrieve &amp; answer</text>
+    <path d="M659 224 H689" class="line"/>
+    <rect x="694" y="207" width="179" height="34" rx="7" fill="#173d36"/><text x="783" y="229" class="tag" style="fill:#fff">Save results</text>
+  </g>
 
-  <!-- Left Panel -->
-  <rect class="panel" x="22" y="74" width="468" height="324" />
-  <text x="38" y="98" class="sec-title">A. Conversation-Level Workers (-w N) &amp; Persistence</text>
-  <text x="38" y="114" class="item-sub">Different isolation_keys run concurrently; each space is sequential</text>
-
-  <rect class="subpanel-blue" x="38" y="128" width="436" height="58" />
-  <text x="52" y="148" class="item-title">Worker 1  →  isolation_key: run01_conv_01</text>
-  <rect class="step-in" x="52" y="156" width="54" height="22" /><text x="79" y="171" text-anchor="middle" class="mono">S1</text>
-  <path class="arrow" d="M 108 167 L 122 167" />
-  <rect class="step-in" x="126" y="156" width="54" height="22" /><text x="153" y="171" text-anchor="middle" class="mono">S2</text>
-  <path class="arrow" d="M 182 167 L 196 167" />
-  <rect class="step-q" x="200" y="156" width="132" height="22" /><text x="266" y="171" text-anchor="middle" class="mono-dark">Retrieve &amp; Answer</text>
-  <path class="arrow" d="M 334 167 L 348 167" />
-  <rect class="step-out" x="352" y="156" width="108" height="22" /><text x="406" y="171" text-anchor="middle" class="item-title">Save conv_01</text>
-
-  <rect class="subpanel-blue" x="38" y="196" width="436" height="58" />
-  <text x="52" y="216" class="item-title">Worker 2  →  isolation_key: run01_conv_02</text>
-  <rect class="step-in" x="52" y="224" width="48" height="22" /><text x="76" y="239" text-anchor="middle" class="mono">S1</text>
-  <path class="arrow" d="M 102 235 L 114 235" />
-  <rect class="step-q" x="118" y="224" width="102" height="22" /><text x="169" y="239" text-anchor="middle" class="mono-dark">Q1 (after S1)</text>
-  <path class="arrow" d="M 222 235 L 234 235" />
-  <rect class="step-in" x="238" y="224" width="46" height="22" /><text x="261" y="239" text-anchor="middle" class="mono">S2</text>
-  <path class="arrow" d="M 286 235 L 298 235" />
-  <rect class="step-q" x="302" y="224" width="66" height="22" /><text x="335" y="239" text-anchor="middle" class="mono-dark">Q2</text>
-  <path class="arrow" d="M 370 235 L 382 235" />
-  <rect class="step-out" x="386" y="224" width="74" height="22" /><text x="423" y="239" text-anchor="middle" class="item-title">Save</text>
-
-  <rect class="step-out" x="38" y="270" width="436" height="112" />
-  <text x="52" y="292" class="item-title">Main-Thread Single Writer &amp; Deterministic Finalization</text>
-  <text x="52" y="311" class="item-sub">1. Incremental JSONL flush after each completed conversation</text>
-  <text x="52" y="328" class="item-sub">2. Isolated error capture without halting sibling conversations</text>
-  <text x="52" y="345" class="item-sub">3. Atomic final rewrite sorted by original dataset order on exit</text>
-  <text x="52" y="362" class="item-sub">4. Thread-safe Rich progress tracks completed items &amp; active workers</text>
-
-  <!-- Right Panel -->
-  <rect class="panel" x="510" y="74" width="468" height="324" />
-  <text x="526" y="98" class="sec-title">B. Static vs. Streaming Interleaved Causality</text>
-  <text x="526" y="114" class="item-sub">Shared prediction loop respects dataset temporal semantics</text>
-
-  <rect class="subpanel-blue" x="526" y="128" width="436" height="116" />
-  <text x="540" y="148" class="item-title">Static Benchmarks (LoCoMo, LongMemEval, BEAM, MemBench)</text>
-  <text x="540" y="165" class="item-sub">Ingest all sessions in order, then evaluate trailing questions</text>
-  <rect class="step-in" x="540" y="178" width="76" height="24" /><text x="578" y="194" text-anchor="middle" class="mono">Ingest S1</text>
-  <path class="arrow" d="M 618 190 L 632 190" />
-  <rect class="step-in" x="636" y="178" width="76" height="24" /><text x="674" y="194" text-anchor="middle" class="mono">Ingest S2</text>
-  <path class="arrow" d="M 714 190 L 728 190" />
-  <rect class="step-q" x="732" y="178" width="114" height="24" /><text x="789" y="194" text-anchor="middle" class="mono-dark">Retrieve Q1..Qk</text>
-  <path class="arrow" d="M 848 190 L 862 190" />
-  <rect class="step-out" x="866" y="178" width="84" height="24" /><text x="908" y="194" text-anchor="middle" class="item-title">Answer LLM</text>
-  <text x="540" y="226" class="item-sub">Supports split stages: ingest (--resume) → query → eval</text>
-
-  <rect class="subpanel-purple" x="526" y="262" width="436" height="120" />
-  <text x="540" y="282" class="item-title">Streaming Benchmark (HaluMem QA · after_session_id)</text>
-  <text x="540" y="299" class="item-sub">Strictly interleaved per session; future sessions cannot leak to Q1</text>
-  <rect class="step-in" x="540" y="314" width="76" height="24" /><text x="578" y="330" text-anchor="middle" class="mono">Ingest S1</text>
-  <path class="arrow" d="M 618 326 L 632 326" />
-  <rect class="step-q" x="636" y="314" width="88" height="24" /><text x="680" y="330" text-anchor="middle" class="mono-dark">QA at S1</text>
-  <path class="arrow" d="M 726 326 L 740 326" />
-  <rect class="step-in" x="744" y="314" width="76" height="24" /><text x="782" y="330" text-anchor="middle" class="mono">Ingest S2</text>
-  <path class="arrow" d="M 822 326 L 836 326" />
-  <rect class="step-q" x="840" y="314" width="110" height="24" /><text x="895" y="330" text-anchor="middle" class="mono-dark">QA at S2</text>
-  <text x="540" y="362" class="item-sub">Split ingest/query &amp; --resume rejected on launch; offline eval allowed</text>
+  <rect x="36" y="283" width="1028" height="106" rx="13" fill="#fff" stroke="#d6e1da"/>
+  <text x="54" y="311" class="head">Streaming benchmark</text>
+  <text x="1046" y="311" class="muted" text-anchor="end">HaluMem · after_session_id</text>
+  <text x="54" y="349" font-size="15" font-weight="700">One conversation</text>
+  <rect x="285" y="325" width="132" height="34" rx="7" class="in"/><text x="351" y="347" class="tag">Ingest S1</text>
+  <path d="M417 342 H447" class="line"/>
+  <rect x="452" y="325" width="132" height="34" rx="7" class="qa"/><text x="518" y="347" class="tag">Answer Q1</text>
+  <path d="M584 342 H614" class="line"/>
+  <rect x="619" y="325" width="132" height="34" rx="7" class="in"/><text x="685" y="347" class="tag">Ingest S2</text>
+  <path d="M751 342 H781" class="line"/>
+  <rect x="786" y="325" width="132" height="34" rx="7" class="qa"/><text x="852" y="347" class="tag">Answer Q2</text>
+  <path d="M918 342 H948" class="line"/>
+  <rect x="953" y="325" width="87" height="34" rx="7" fill="#173d36"/><text x="996" y="347" class="tag" style="fill:#fff">Save</text>
+  <text x="54" y="377" class="muted">Each answer step includes retrieval; split ingest/query and resume are unavailable for streaming tasks.</text>
+  <text x="36" y="411" class="muted">Evaluation follows prediction. Static ingest may be replayed if the server supports persistent idempotency.</text>
 </svg>
