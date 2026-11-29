@@ -20,14 +20,14 @@ created: 2026-11-29
 ## 如何做（技术实现）
 
 1. **前置授权门禁（必须满足后才发起付费调用）**：
-   - 开始真实容器评测前，向用户确认 `.env` 中实际使用的模型（Mem0 提取模型、Embedding 模型、Answer/Judge LLM）、预计 API 调用预算（5 基准 12 题冒烟约 12 Answer + 13 JSON Judge + BEAM `event_ordering` 对齐调用 + 14 个 Session 的 Mem0 提取/Embedding 调用）并获得明确授权。
+   - 开始真实容器评测前，向用户确认 `.env` 中实际使用的模型（Mem0 提取模型、Embedding 模型、Answer/Judge LLM）、预计 API 调用预算（5 基准 12 题冒烟约 12 Answer + 13 JSON Judge + BEAM `event_ordering` 对齐调用 + 14 个 Session 写入所触发的 Mem0 提取/Embedding 调用（内部调用量按实际实现估算，不保证每 Session 仅一次））并获得明确授权。
 2. **真实端到端 5 基准 12 题 `--smoke` 验证**：
-   - 启动 `integrations/mem0/docker-compose.yml`（清零或使用全新 `run-id` 与持久化卷）。
+   - 启动 `integrations/mem0/docker-compose.yml`（使用全新 run ID；如需重置，须同步清理记忆与成功记录，且不得清理用户已有实验数据）。
    - 执行真实冒烟：
-     `uv run membridge run -b all --smoke -u http://127.0.0.1:8002 --method-name mem0 --method-version 2.0.4-oss -w 2 --run-id <verified_smoke_run_id>`
+     `uv run membridge run -b all --smoke -u http://127.0.0.1:8002 --server-method mem0 --server-version 2.0.4-oss -w 2 --run-id <verified_smoke_run_id>`
    - 检查输出产物与终端报告：
      - 确认 LoCoMo、LongMemEval、BEAM（逐条 rubric 与 `event_ordering_metrics`）、MemBench、HaluMem（严格 `after_session_id` 交错）全部写入、检索、答题、评分与落盘；
-     - 允许存在合法错答、合法空记忆或 `UNDECIDABLE`，但不允许未察觉的 HTTP 错误、协议解析失败、SILENT `JUDGE_ERROR` 或异常 `event_ordering_error_count`；
+     - 允许存在合法错答、合法空记忆或 `UNDECIDABLE`，但不允许未察觉的 HTTP 错误、协议解析失败、SILENT `JUDGE_ERROR` 或异常 `event_ordering_error_count`；检查 Mem0 容器日志中可能被 SDK 内部捕获的提取/Embedding/存储异常，不以合法空记忆等同于错误，也不把仅 HTTP 成功当作真实写入无误；
      - 验证产物不泄露 `.env` 密钥，`manifest.json` 正确标记 `is_smoke=true`、`formal_eligible=false`，且该实验目录不会被提交到 Git。
 3. **发布收口与文档同步**：
    - 在 `docs/research/mem0-integration.md` 与本卡备注如实记录脱敏后的真实冒烟摘要（使用模型、版本号、并发 `w=2`、总耗时、可观测 token/延迟摘要、失败/限制项，不以分数高低作为优劣结论）。
@@ -53,4 +53,4 @@ created: 2026-11-29
 
 ## 备注
 
-- 本卡当前为 `todo` 规划态，依赖 `task-007` 完成及用户对真实付费调用的显式授权。
+- 本卡为 `todo`，依赖 task-007 完成及用户对真实付费调用的另行显式授权；当前授权仅覆盖前两卡的离线实施与容器验证。
