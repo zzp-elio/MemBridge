@@ -5,8 +5,8 @@
 ## 当前焦点
 
 - 已完成 `task-001` 至 `task-005` 重构与离线验证，并已完成 **BEAM `event_ordering` 对齐异常处理的最终收口**：保留上游 `"yes" in raw.lower()` 对齐判断口径，同时修复异常在 `EvaluationRunSummary` / `summary.*.json` / `native_report.*.json`（`event_ordering_error_count` 与 `provisional=True`、`formal_eligible=False`）、`reporting/fusion.py` 正式融合准入拦截及 CLI/`--smoke` 非零退出码中的传播。
-- 已基于本地 `third_party/methods/mem0-main/`（`mem0ai==2.0.4`）与历史接入提交完成 Mem0 OSS 接入与 Docker 部署调研，产出 [Mem0 集成调研](docs/research/mem0-integration.md) 与下一阶段任务卡 `task-006` 至 `task-008`（当前均保持 `todo` 规划态，**提交实施方案待用户审查确认后启动实施**）。
-- 范围边界维持不变：只接入 Mem0 开源版作为唯一真实参考记忆系统，不接入其他记忆系统，不执行全量真实评测，暂未调用任何真实付费 API。
+- 已基于本地 `third_party/methods/mem0-main/`（`mem0ai==2.0.4`）与历史接入提交完成 Mem0 OSS 接入与 Docker 部署调研，产出 [Mem0 集成调研](docs/research/mem0-integration.md) 与下一阶段任务卡 `task-006` 至 `task-008`（用户已确认实施方案，当前仍均为 `todo`，可认领 task-006）。
+- 范围边界维持不变：只接入 Mem0 开源版作为唯一真实参考记忆系统，不接入其他记忆系统，不执行全量真实评测，暂未调用任何真实付费 API。task-006/007 已获实施授权；task-008 的真实 API 调用须另行授权。
 
 ## 任务表
 
@@ -19,14 +19,14 @@
 - [task-007](docs/tasks/task-007.md) | todo | Mem0 独立 Docker 部署与接入文档
 - [task-008](docs/tasks/task-008.md) | todo | 授权真实端到端冒烟与开源发布收口
 
-## 后续路线（待审查与实施）
+## 后续路线（已确认，待实施）
 
-用户已明确收缩接入范围：MemBridge 的交付目标是一个可使用、可扩展的评测框架，而非覆盖所有记忆系统。只需提供一个真实接入示例并验证完整链路。以下路线与任务表 `task-006`–`task-008` 对应（均需在各自执行前提满足后按单卡顺序认领）；技术细节见 [docs/research/mem0-integration.md](docs/research/mem0-integration.md)。
+用户已明确收缩接入范围：MemBridge 的交付目标是一个可使用、可扩展的评测框架，而非覆盖所有记忆系统。只需提供一个真实接入示例并验证完整链路。以下路线与任务表 `task-006`–`task-008` 对应（均需在各自执行前提满足后按单卡顺序认领）；技术细节见 [Mem0 调研](docs/research/mem0-integration.md) 与 [决定 003](docs/decisions/003-mem0-and-ingest-replay.md)。
 
 | 顺序 | 工作 | 状态 | 对应卡片 | 完成条件 |
 |---|---|---|---|---|
 | 1 | 最终小范围返修 | done | - | 保留 BEAM 上游 `yes` 等价判断；修复对齐调用异常在摘要、原生报告、`provisional`、正式融合准入与 CLI/冒烟非零退出码中的传播并补齐离线回归 |
-| 2 | Mem0 OSS 参考接入 | todo | [task-006](docs/tasks/task-006.md) | 固定 `mem0ai==2.0.4`；实现隔离目录 `integrations/mem0/` 薄 HTTP Wrapper（`/ingest`、`/retrieve`、`/health`），完成 `isolation_key -> user_id` 映射、空白校验 400、speaker/时间戳保真、LLM 吞错拦截、SQLite 持久 `(isolation_key, session_id)` 幂等与并发锁，并通过零外部 API 离线测试与本地 loopback 冒烟链路 |
+| 2 | Mem0 OSS 参考接入及静态 Ingest 恢复 | todo | [task-006](docs/tasks/task-006.md) | 固定 Mem0 版本；完整 Session 一次 add、content 保留 speaker 与时间、SQLite 成功记录幂等、SDK 异常正常传播；显式静态 ingest --resume 从头重发，核对原实验身份，离线回归通过 |
 | 3 | Mem0 独立 Docker 部署与接入文档 | todo | [task-007](docs/tasks/task-007.md) | 基于 Qdrant Server 容器（非 `:latest` 漂移标签）与持久化卷提供可复现 `Dockerfile` + `docker-compose.yml`，默认 `MEM0_TELEMETRY=false`、Build 期预装 `en_core_web_sm`、单进程 `uvicorn --workers 1`；完成无付费 API 镜像构建与就绪检查，撰写 `integrations/mem0/README.md` |
 | 4 | 真实端到端冒烟 | todo | [task-008](docs/tasks/task-008.md) | 经用户明确授权后启动真实 Mem0 + Qdrant，执行 `uv run membridge run -b all --smoke -w 2`，核验五基准 12 题全链路、HaluMem 交错时序、BEAM 逐 rubric 与事件排序及诊断报告，如实记录配置、调用量、耗时与限制 |
 | 5 | 开源发布收口 | todo | [task-008](docs/tasks/task-008.md) | 在真实冒烟完成基础上更新公开 README 链接、校验全量离线测试、CI 与文档一致性；版本/Release 由用户决定 |
@@ -35,7 +35,7 @@
 
 - 不接入 MemoryOS、LightMem、SimpleMem、A-Mem 等其他系统；不构建统一 SDK、插件管理平台或多系统部署矩阵。
 - 不要求跑 9,307 道全量真实题目，也不以比较各记忆系统准确率为交付目标；不自动启动付费调用。
-- 不改变已确定的 HTTP 契约、评测协议、并发和融合架构。接入方依赖与评测框架依赖保持隔离；不将第三方整个源码或密钥提交到仓库。
+- 不改变已确定的 HTTP 契约、评测协议、并发和融合架构。仅增加用户显式静态 ingest --resume；不做流式恢复、客户端 Session 状态表、远端断点查询、自动恢复、跨存储事务、分块或 Monkey Patch。接入方依赖与评测框架依赖保持隔离；不将第三方整个源码或密钥提交到仓库。
 - 先用本地 Fake/HTTP 契约测试验证 Wrapper（`task-006`），再验证容器构建与健康启动（`task-007`），最后经授权进行真实测试（`task-008`）；未跑的真实实验不标为完成。
 
 ## 当前技术决定
@@ -43,8 +43,10 @@
 - [001](docs/decisions/001-refactor-contract.md)：本轮业务契约与工程边界；明确区分已确定规则与待查证上游细节。
 - [002](docs/decisions/002-evaluation-fidelity-and-reuse.md)：恢复 BEAM 官方评分、明确实验复用与报告边界。
 
+- [003](docs/decisions/003-mem0-and-ingest-replay.md)：最小 Mem0 接入与显式静态 Ingest 重发恢复（用户已确认，待实施）。
+
 ## 验证状态
 
 已执行本轮离线验证（`uv run pytest -v`：67 passed、0 failed、0 skipped；`uv run python scripts/check_tasks.py`：`Task consistency OK: 8 cards`；`git diff --check` 无空白错误），涵盖 BEAM `event_ordering` 对齐异常传播至 `provisional` 与冒烟失败退出码回归；此前已在 `task-005` 完成 `uv sync --group dev`、`uv lock --check`、基于本地真实 `data/` 核实五基准完整题目数（9,307 原生 / 5,776 融合）及纯 Python Kendall $\tau_b$ 对照验证。**尚未执行且不宣称通过**：`integrations/mem0/` 运行时代码、Mem0 + Qdrant Docker 镜像构建与容器启动、真实付费外部 LLM / Embedding API 全链路冒烟与全量实验产物。
 
-独立审查：此前提交 `0eab727` 的 [GitHub Actions](https://github.com/zzp-elio/MemBridge/actions/runs/46125478934) 成功（64 passed、1 skipped）；当前工作区含 BEAM 事件对齐异常收口修复及 Mem0 调研/任务规划文档改动，待独立审查确认后认领 `task-006`。
+独立审查：提交 `c1976b7` 的 [GitHub Actions](https://github.com/zzp-elio/MemBridge/actions/runs/46217108277) 成功（66 passed、1 skipped，跳过本地真实数据测试）；BEAM 收口通过审查。本次仅更新实施决策和任务文档，未修改运行时代码或执行付费 API。静态 ingest --resume 与 Mem0 接入尚未实施。执行者可直接认领 task-006。
