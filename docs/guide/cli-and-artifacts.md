@@ -89,7 +89,7 @@
 ```
 
 - **双轨延迟语义**：`latency_ms` 为服务端可选自报计算耗时（缺省保持 `null`，上报错为 `0` 则保留 `0`）；MemBridge 在客户端使用 `time.perf_counter()` 独立记录完整 HTTP 往返耗时（Wall-Clock Latency），两者互不覆盖。
-- **可选鉴权头**：若环境变量设置了 `MEMORY_SERVER_TOKEN`，客户端在请求头附带 `Authorization: Bearer <token>`（任何日志与产物中不会输出明文密钥）。
+- **可选鉴权头**：若环境变量设置了 `MEMORY_SERVER_TOKEN`，客户端在请求头附带 `Authorization: Bearer <token>`（运行日志会对常见凭据格式和已配置的环境变量密钥进行脱敏）。
 
 ---
 
@@ -102,7 +102,7 @@ MemBridge 严格分离 **结构化结果通道 (`stdout`)** 与 **进度/诊断�
   - 交互式 TTY 终端启用基于 Rich `Progress` 的实时进度条（展示阶段名称、进度条、完成数/总数、百分比、已用耗时与活跃 worker/汇总信息）；
   - 非 TTY（重定向文件、管道、CI、`NO_COLOR`、`TERM=dumb`）自动降级为按步长/时间间隔节流的 `[progress] ...` 纯文本行，不含 ANSI 转义序列或 `\r`；
   - 静态执行呈现两阶段（`Ingest` -> `Retrieve & Answer`）；HaluMem 流式执行同步追踪双进度条（`Ingest (streaming)` 与 `Retrieve & Answer (interleaved)`）；
-  - HTTP `/retrieve` 重试、LLM Judge 重试、局部异常与最终摘要均经由脱敏边界后记录，不泄露 API Key、Authorization 头、对话正文、记忆文本或 Prompt。
+  - HTTP `/retrieve` 重试、LLM Judge 重试、局部异常与最终摘要均经由脱敏边界后记录。常见凭据格式、已配置的环境变量密钥和敏感结构化字段会被遮蔽；第三方服务的任意自由文本不保证完全脱敏。分享日志和含原始上下文的实验产物前，请自行检查。
 
 ---
 

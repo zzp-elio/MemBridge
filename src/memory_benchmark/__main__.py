@@ -663,8 +663,8 @@ def _execute_single_benchmark(
         if prior_url and current_url and prior_url.rstrip("/") != current_url.rstrip("/"):
             action_label = "ingest --resume" if is_ingest_resume else "query"
             print(
-                f"Warning: {action_label} --server-url '{current_url}' differs from prior ingest server_url "
-                f"'{prior_url}'. Ensure this endpoint still points to the same persisted Memory Server state.",
+                f"Warning: {action_label} --server-url '{redact_url(current_url)}' differs from prior ingest server_url "
+                f"'{redact_url(prior_url)}'. Ensure this endpoint still points to the same persisted Memory Server state.",
                 file=sys.stderr,
             )
 

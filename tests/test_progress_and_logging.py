@@ -103,6 +103,48 @@ def test_sanitization_and_markup_safety(tmp_path: Path) -> None:
     assert events[0]["payload"]["turns"] == "<redacted>"
 
 
+def test_redaction_handles_malformed_urls_and_quoted_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("API_KEY", "opaque-example-credential")
+    monkeypatch.setenv("MEMORY_SERVER_TOKEN", "custom-memory-token")
+    for url in (
+        "https://user:private@host:bad/ingest",
+        "https://user:private@host:99999/ingest",
+        "https://[broken",
+    ):
+        assert redact_url(url) == "<invalid-url>"
+        assert sanitize_payload({"server_url": url})["server_url"] == "<invalid-url>"
+        assert "<invalid-url>" in sanitize_log_text(url)
+
+    message = (
+        'HTTP 401 {"api_key": "quoted-key with spaces", '
+        "'password': 'quoted-pass', "
+        '"Authorization": "Basic dXNlcjpwYXNz"} '
+        "opaque-example-credential custom-memory-token "
+        "https://user:private@host:bad/ingest"
+    )
+    buf = io.StringIO()
+    logger = RunLogger(
+        tmp_path / "logs",
+        console=Console(file=buf, force_terminal=False, no_color=True),
+        is_tty=False,
+    )
+    logger.warning(message)
+    logger.log_event("remote_error", {"error": message})
+    for output in (
+        buf.getvalue(),
+        logger.run_log_path.read_text(encoding="utf-8"),
+        logger.events_path.read_text(encoding="utf-8"),
+    ):
+        assert "HTTP 401" in output
+        for secret in (
+            "quoted-key", "with spaces", "quoted-pass", "dXNlcjpwYXNz",
+            "opaque-example-credential", "custom-memory-token", "user:private",
+        ):
+            assert secret not in output
+
+
 def test_live_progress_updates_during_execution_and_tracks_active_workers(tmp_path: Path) -> None:
     """通过 Gate/Barrier 验证长耗时期间实时递增更新（非仅结束绘制）与实际活跃 worker 计数。"""
     ds = Dataset(

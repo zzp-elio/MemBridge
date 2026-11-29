@@ -32,11 +32,12 @@ from rich.progress import (
 )
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_AUTH_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
 _KEY_TOKEN_RE = re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}\b")
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|auth[_-]?token|access[_-]?token|password|secret)\s*([:=])\s*([^\s,;'\"]+)"
+    r"""(?i)(\b(?:api[_-]?key|api[_-]?token|authorization|auth[_-]?token|access[_-]?token|memory[_-]?server[_-]?token|password|secret|token)\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)"""
 )
+_SECRET_ENV_NAMES = ("API_KEY", "OPENAI_API_KEY", "MEMORY_SERVER_TOKEN")
 
 _REDACTED_FIELD_KEYS = frozenset(
     {
@@ -93,16 +94,18 @@ def redact_url(raw_url: str | None) -> str:
     text = str(raw_url).strip()
     try:
         parsed = urlsplit(text)
+        if not parsed.scheme or not parsed.netloc:
+            return "<invalid-url>"
+        hostname = parsed.hostname or ""
+        if not hostname:
+            return "<invalid-url>"
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        port = parsed.port
+        port_suffix = f":{port}" if port is not None else ""
+        return urlunsplit((parsed.scheme, f"{hostname}{port_suffix}", parsed.path, "", ""))
     except ValueError:
         return "<invalid-url>"
-    if not parsed.scheme or not parsed.netloc:
-        return text
-    hostname = parsed.hostname or ""
-    if ":" in hostname and not hostname.startswith("["):
-        hostname = f"[{hostname}]"
-    port_suffix = f":{parsed.port}" if parsed.port is not None else ""
-    safe_netloc = f"{hostname}{port_suffix}"
-    return urlunsplit((parsed.scheme, safe_netloc, parsed.path, "", ""))
 
 
 def sanitize_log_text(value: Any, *, max_len: int = 300) -> str:
@@ -111,9 +114,15 @@ def sanitize_log_text(value: Any, *, max_len: int = 300) -> str:
         return ""
     text = str(value).replace("\r", " ").replace("\n", " ")
     text = _URL_RE.sub(lambda m: redact_url(m.group(0)), text)
-    text = _BEARER_RE.sub("Bearer ***REDACTED***", text)
+    # Remove configured opaque credentials even when a remote error echoes
+    # them without a label. Ignore empty/very short values to avoid mangling logs.
+    for name in _SECRET_ENV_NAMES:
+        secret = os.environ.get(name, "").strip()
+        if len(secret) >= 8:
+            text = text.replace(secret, "***REDACTED***")
+    text = _AUTH_RE.sub(r"\1 ***REDACTED***", text)
     text = _KEY_TOKEN_RE.sub("***REDACTED***", text)
-    text = _SECRET_KV_RE.sub(r"\1\2***REDACTED***", text)
+    text = _SECRET_KV_RE.sub(r"\1***REDACTED***", text)
     text = " ".join(text.split())
     if max_len > 3 and len(text) > max_len:
         return text[: max_len - 3] + "..."
